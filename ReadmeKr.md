@@ -1,4 +1,4 @@
-# ژێرنووسی کوردی
+﻿# ژێرنووسی کوردی
 
 - [English](Readme.md)
 
@@ -36,6 +36,10 @@
 
 </ul>
 
+**زیرەکی دەستکرد :** دەتوانیت پرسیار و گفتوگۆ بکەی لەسەر ڤیدیۆکە لەگەڵ زیرەکی دەستکرد
+
+> **تێبینی ⚠️:** هەندێک مۆدێلی خۆڕایی زیرەکی دەستکرد بەکاردەهێنێت لەوانەیە هەندێک جار زۆر خاو بێت یان کار ناکات
+
 **(Open Source):** سه‌رچاوە کراوەیە و هه‌موو کەس دەتوانێ بەشداربێت
 
 
@@ -52,17 +56,18 @@
  
 ### بۆ بەکارهێنەرانی فایەرفۆکس ✅
 
-ئێستا ئكستێنشنێکە بە فەرمی لە ئكستێنشنێکانی  فایەرفۆکس  ستۆر  بەردەستە (*^_^*)
+ئێستا ئكستێنشنێکە بە فەرمی لە ئكستێنشنێکانی و Edge فایەرفۆکس  ستۆر  بەردەستە (*^_^*)
 
+👈 [ئنستاڵ کردن لە ئكستێنشنێکانی  Edge](https://microsoftedge.microsoft.com/addons/detail/kurdish-subtitles/lnlnpggaegbbcialkkockfgaajoefiba)
 👈 [ئنستاڵ کردن لە ئكستێنشنێکانی  فایەرفۆکس](https://addons.mozilla.org/firefox/addon/kurdish-subtitles/)
 
-پێویست بە ئنستاڵ کردنی دەستی ناکات تەنها کلیک لە "Add to Firefox" بکە و تەواو بوویت.
+پێویست بە ئنستاڵ کردنی دەستی ناکات تەنها کلیک لە "Add" بکە و تەواو بوویت.
 
 ---
 
-### بۆ Chrome, Edge, Brave (ئنستاڵ کردنی دەستی)
+### بۆ Chrome, Brave (ئنستاڵ کردنی دەستی)
 
-> **تێبینی ⚠️:** ئەم ئكستێنشنەکە بۆ ئێستا پێویستی بە **ئنستاڵ کردنی دەستی** هەیە. دەتوانیت Edge, Chrome, Brave,
+> **تێبینی ⚠️:** ئەم ئكستێنشنەکە بۆ ئێستا پێویستی بە **ئنستاڵ کردنی دەستی** هەیە. دەتوانیت Chrome, Brave,
 
 <ol dir="rtl">
 
@@ -139,9 +144,9 @@
     <li>ئینگلیزی ✅</li>
     <li>عەرەبی ✅</li><li>**بڵاوکردنەوەی لە ستۆر:**  بۆ دابەزاندن و ئنستاڵ کردن بە یەک کلیک
     <li>**Firefox Add-ons Store:** ✅ ئێستا بەردەستە: [ئنستاڵ کردن لە فایەرفۆکسەوە](https://addons.mozilla.org/firefox/addon/kurdish-subtitles/)</li>
-    <li>**Chrome Web Store:** ئەگەر ئەکاونت دروست بکەم بە 5$ جارێ نا</li>
-    <li>**Edge Web Store:** بەم زووانە </li>
+    <li>**Edge Web Store:** ✅ ئێستا بەردەستە: [ئنستاڵ کردن لە Edge](https://microsoftedge.microsoft.com/addons/detail/kurdish-subtitles/lnlnpggaegbbcialkkockfgaajoefiba)</li>
      <li>**ئەپی مۆبایل (Android & iOS):** پشتگیری بۆ مۆبایل (Android & iOS) لەگەڵ [Kurdish Subtitles app](https://github.com/BDXBB/kurdish-subtitles-app) Flutter بەم زووانە </li>
+     <li>AI assistant ⌛</li>
 </ul>
 
 ---

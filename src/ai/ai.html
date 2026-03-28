@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI Tools - Kurdish Subtitles</title>
+  <style>
+    :root {
+      --bg: #0e1419;
+      --bg-accent: #12202a;
+      --panel: #17222b;
+      --panel-soft: #1e2d38;
+      --text: #f4f4f4;
+      --muted: #9fb0bf;
+      --accent: #2ecc71;
+      --accent-strong: #21b35f;
+      --danger: #f39c12;
+      --shadow: rgba(3, 12, 18, 0.45);
+      --border: rgba(255, 255, 255, 0.08);
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font-family: "Trebuchet MS", "Franklin Gothic Medium", "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top, #1c2f3c 0%, #0b1217 55%, #080c10 100%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      background: linear-gradient(120deg, rgba(46, 204, 113, 0.18), transparent 40%),
+                  linear-gradient(210deg, rgba(52, 152, 219, 0.15), transparent 45%);
+      opacity: 0.6;
+      pointer-events: none;
+    }
+    .app {
+      position: relative;
+      z-index: 1;
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 32px 20px 60px;
+      display: grid;
+      gap: 18px;
+    }
+    header {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      animation: fadeUp 0.6s ease-out both;
+    }
+    header h1 {
+      margin: 0;
+      font-size: clamp(1.8rem, 3vw, 2.6rem);
+      letter-spacing: 0.5px;
+    }
+    header p {
+      margin: 0;
+      color: var(--muted);
+      line-height: 1.6;
+    }
+    .panel {
+      background: linear-gradient(145deg, rgba(30, 45, 56, 0.95), rgba(17, 28, 36, 0.95));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      box-shadow: 0 20px 40px var(--shadow);
+      display: grid;
+      gap: 14px;
+      animation: fadeUp 0.6s ease-out both;
+    }
+    .panel h2 {
+      font-size: 1.1rem;
+      margin: 0;
+    }
+    .grid {
+      display: grid;
+      gap: 12px;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    }
+    label {
+      font-size: 0.9rem;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 6px;
+    }
+    input, select, textarea {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      background: var(--panel);
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    textarea {
+      min-height: 120px;
+      resize: vertical;
+    }
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+    .actions {
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    }
+    button {
+      padding: 10px 14px;
+      border: none;
+      border-radius: 10px;
+      background: var(--accent);
+      color: #0c1a12;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 0.2s ease, box-shadow 0.2s ease;
+    }
+    button:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 10px 18px rgba(46, 204, 113, 0.25);
+    }
+    button.secondary {
+      background: var(--panel-soft);
+      color: var(--text);
+    }
+    button.danger {
+      background: var(--danger);
+      color: #1b1205;
+    }
+    .status {
+      font-size: 0.9rem;
+      color: var(--muted);
+      min-height: 20px;
+    }
+    .output {
+      background: rgba(6, 12, 15, 0.75);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 12px;
+      padding: 12px;
+      white-space: pre-wrap;
+      line-height: 1.6;
+      max-height: 300px;
+      overflow: auto;
+    }
+    .tag {
+      background: rgba(46, 204, 113, 0.2);
+      color: var(--accent);
+      border: 1px solid rgba(46, 204, 113, 0.3);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+    }
+    @keyframes fadeUp {
+      from {
+        opacity: 0;
+        transform: translateY(10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+    @media (max-width: 720px) {
+      .app {
+        padding: 20px 16px 40px;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      * {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>AI Tools</h1>
+      <p>Summarize videos, chat with the transcript, improve translations, and suggest vocabulary in one place.</p>
+    </header>
+
+    <section class="panel">
+      <h2>AI Provider</h2>
+      <div class="grid">
+        <div>
+          <label for="ai-provider">Provider</label>
+          <select id="ai-provider"></select>
+        </div>
+        <div>
+          <label for="ai-model">Model</label>
+          <input id="ai-model" type="text" list="ai-model-list" placeholder="مثال: gpt-4o-mini">
+          <datalist id="ai-model-list"></datalist>
+        </div>
+        <div>
+          <label for="ai-api-key">API Key (Optional)</label>
+          <input id="ai-api-key" type="password" placeholder="Enter API key">
+        </div>
+        <div>
+          <label for="ai-base-url">Base URL (Custom)</label>
+          <input id="ai-base-url" type="text" placeholder="https://api.example.com/v1">
+        </div>
+      </div>
+      <div class="row">
+        <button id="save-ai-settings" class="secondary">Save Settings</button>
+        <span class="status" id="ai-settings-status"></span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Context</h2>
+      <div class="grid">
+        <div>
+          <label for="context-mode">Context Source</label>
+          <select id="context-mode">
+            <option value="full">Full Transcript</option>
+            <option value="current">Current Subtitle</option>
+          </select>
+        </div>
+        <div>
+          <label for="output-language">Output Language</label>
+          <select id="output-language">
+            <option value="auto">Auto (Subtitle Target)</option>
+            <option value="ckb">Kurdish (Sorani)</option>
+            <option value="ku">Kurdish (Kurmanji)</option>
+            <option value="ar">Arabic</option>
+            <option value="fa">Persian</option>
+            <option value="tr">Turkish</option>
+            <option value="ru">Russian</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+      </div>
+      <div class="row">
+        <span class="tag" id="transcript-status">No transcript loaded</span>
+        <button id="load-transcript" class="secondary">Load Transcript</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Actions</h2>
+      <div class="grid">
+        <div>
+          <label for="question-input">Ask a question</label>
+          <input id="question-input" type="text" placeholder="Ask about something in the video...">
+        </div>
+        <div>
+          <label for="custom-notes">Extra instructions (optional)</label>
+          <input id="custom-notes" type="text" placeholder="Example: keep the answer short">
+        </div>
+      </div>
+      <div class="actions">
+        <button id="action-summary">Summarize Video</button>
+        <button id="action-chat">Chat with Video</button>
+        <button id="action-improve">Improve Translation</button>
+        <button id="action-words">Suggest Words</button>
+      </div>
+      <div class="status" id="action-status"></div>
+    </section>
+
+    <section class="panel">
+      <h2>Output</h2>
+      <div class="output" id="ai-output">AI output will appear here.</div>
+      <div class="row">
+        <button id="show-on-video" class="secondary">Show on video</button>
+        <button id="clear-output" class="danger">Clear</button>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./ai.js"></script>
+</body>
+</html>

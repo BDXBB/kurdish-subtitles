@@ -1,4 +1,4 @@
-# Kurdish Subtitles
+﻿# Kurdish Subtitles
 
 - [کوردی](ReadmeKr.md)
 
@@ -28,6 +28,8 @@
     *   Udemy ✅
     *   linkedin
     *   *(More platforms soon?)*
+*   **AI Assistant:** Ask questions and chat about the video using AI
+    > **Note ⚠️:** Some free AI models are used, so it may be slow or unavailable sometimes
 *   **Open Source:** The code is public and everyone is welcome to contribute
 
 > Want to see another site supported? Feel free to open an issue to request it? or just Contact us
@@ -40,19 +42,20 @@
 
  ## Installation & Usage 
  
- ### For Firefox Users ✅
+ ### For Firefox & Edge Users ✅
 
- The extension is now officially available on the Firefox Add-ons Store (*^_^*)
+ The extension is now officially available on the Firefox & Edge Add-ons Stores (*^_^*)
 
+👉 [Install from Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/kurdish-subtitles/lnlnpggaegbbcialkkockfgaajoefiba)
 👉 [Install from Firefox Add-ons](https://addons.mozilla.org/firefox/addon/kurdish-subtitles/)
 
-No need for manual installation just click "Add to Firefox" and you're done.
+No need for manual installation just click "Add" and you're done.
 
 ---
 
-### For Chrome, Edge, Brave (Manual Installation)
+### For Chrome, Brave (Manual Installation)
 
-> **Note ⚠️:** This extension still requires  **manual installation** for now on Chrome, Edge, Brave
+> **Note ⚠️:** This extension still requires  **manual installation** for now on Chrome, Brave
 
 1.  **Download the Extension:**
     *   Go to the [**Releases Page**](https://github.com/BDXBB/kurdish-subtitles/releases) of this repository.
@@ -105,8 +108,9 @@ We have many ideas to improve this extension Here are some of the main goals:
 *   **Official Store Publication:** Publishing the extension for easy one click installation 
     *   **Firefox Add-ons Store:** ✅ Available now: [Install from Firefox](https://addons.mozilla.org/firefox/addon/kurdish-subtitles/)
     * **Chrome Web Store:** if I create a Devloper account for $5 not yet
-    * **Edge Web Store:** Soon
+    * **Edge Web Store:** ✅ Available now: [Install from Edge](https://microsoftedge.microsoft.com/addons/detail/kurdish-subtitles/lnlnpggaegbbcialkkockfgaajoefiba)
 *  **Mobile App (Android & iOS):** Support for mobile devices (Android & iOS) With Flutter [Kurdish Subtitles app](https://github.com/BDXBB/kurdish-subtitles-app) Soon
+*  **AI Assistant:** ⌛
 ---
 
 ## Contributing 🤝 

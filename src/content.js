@@ -6,41 +6,572 @@ let settings = {
   Fromlanguagevalue: 'auto',
   // Get The API_KEY it From GOOGLE Cloud Console > APIs & Services > Credentials > & Enable Google Translation Api 
   // PAG like Paid Api from Google > idk just a name I liked
-  PAG_API_KEY: null
+  PAG_API_KEY: null,
+  FONT_SIZE: null
 };
 let subtitleIntervalId = null;  // To Stop old setInterval
 let subtitles = null;
+let subtitlesAreTranslated = false;
+let activeVideo = null;
+let hoverVideoId = null;
+let hoverVideoElement = null;
+let hoverCardElement = null;
+let hoverPreviewTimer = null;
+let lastVideoSrc = null;
+let mainInFlight = false;
+let mainQueued = false;
+const TRANSLATION_LOOKAHEAD = 8;
+const TRANSLATION_CONCURRENCY = 2;
+const TRANSLATION_RETRY_MS = 30000;
+const translationCache = new Map();
+const translationQueue = [];
+let translationInFlight = 0;
+let translationGeneration = 0;
+let translationRequestId = 0;
+let subtitleRenderSessionId = 0;
+let subtitleFetchRequestId = 0;
+let captionODFetcher = null;
+const IDB_NAME = 'kcfs_cache';
+const IDB_VERSION = 1;
+const IDB_SUBTITLE_STORE = 'subtitles';
+const IDB_TRANSLATION_STORE = 'translations';
+const SUBTITLE_CACHE_STORAGE_KEY = 'kcfs_subtitle_cache_v1';
+const SUBTITLE_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 days
+const SUBTITLE_CACHE_MAX_ENTRIES = Infinity; // No limit
+const SUBTITLE_CACHE_MAX_CHARS = Infinity; // No limit
+const subtitleMemoryCache = new Map();
+const TRANSLATION_CACHE_STORAGE_PREFIX = 'kcfs_translation_cache_v1:';
+const TRANSLATION_CACHE_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+const TRANSLATION_CACHE_MAX_ENTRIES = 800;
+const TRANSLATION_CACHE_MAX_KEYS = 30;
+let persistentTranslationKey = null;
+let persistentTranslationStorageKey = null;
+let persistentTranslationMap = new Map();
+let persistentTranslationSaveTimer = null;
+let idbPromise = null;
+const idbPruneTimers = new Map();
+const TIMEDTEXT_EVENT_TYPE = 'KCFS_TIMEDTEXT_URL';
+const TIMEDTEXT_REQUEST_TYPE = 'KCFS_TIMEDTEXT_GET';
+const TIMEDTEXT_FETCH_TYPE = 'KCFS_TIMEDTEXT_FETCH';
+const TIMEDTEXT_FETCH_RESPONSE_TYPE = 'KCFS_TIMEDTEXT_FETCH_RESPONSE';
+const TIMEDTEXT_SET_TLANG = 'KCFS_TIMEDTEXT_SET_TLANG';
+const TIMEDTEXT_SET_DEBUG = 'KCFS_TIMEDTEXT_DEBUG';
+let timedtextState = { url: '', videoId: '', ts: 0 };
+let timedtextFetchCounter = 0;
+let timedtextBlockedUntil = 0;
+let timedtextLastBlockNotice = 0;
+let subtitleStatusReason = null;
+let statusMessageShown = false;
+const SUBTITLE_TICK_MS = 220;
+const HOVER_SUBTITLE_LEAD_SECONDS = 0.22;
+let aiEnabled = true;
+let aiUi = null;
+const aiState = {
+  subtitles: null,
+  videoInfo: null,
+  lastOutput: '',
+  modelsByProvider: {},
+  imageModelsByProvider: {},
+  lastVideoUrl: '',
+  isLoadingTranscript: false,
+  lastAction: null,
+  requestId: 0,
+  noTranscriptNotice: false
+};
 
+const RTL_LANGS = new Set(['ar', 'ckb', 'fa', 'ur', 'he', 'ps', 'dv']);
+function normalizeLang(lang) {
+  return (lang || '').toLowerCase();
+}
+function isRtlLang(lang) {
+  return RTL_LANGS.has(normalizeLang(lang));
+}
+function normalizeFontSize(value) {
+  const parsed = parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 18;
+}
+function normalizeSubtitleText(text) {
+  return (text || '').trim().replace(/\s+/g, ' ');
+}
 
-  // Not Tested But Shoud Work It use Google Translation Api NEED GOOGLE Cloud Console Sine i am in Iraq i Can't Use it WOW Whyy??? 
-  async function PAGItranslate(text, targetLang = 'ckb', sourceLang = 'auto') {
-    try {
-      const res = await fetch(`https://translation.googleapis.com/language/translate/v2?key=${PAG_API_KEY}`, {
-        method: "POST",
-        body: JSON.stringify({
-          q: text,
-          source: sourceLang,
-          target: targetLang,
-          format: "text"
-        }),
-        headers: {
-          "Content-Type": "application/json"
-        }
-      });
+function getCaptionODFetcher() {
+  if (captionODFetcher) return captionODFetcher;
+  if (typeof window !== 'undefined' && window.__kcfsCaptionODInstance) {
+    captionODFetcher = window.__kcfsCaptionODInstance;
+    return captionODFetcher;
+  }
+  captionODFetcher = new YouTubeCaptionOD();
+  captionODFetcher.init();
+  return captionODFetcher;
+}
 
-      const data = await res.json();
-      const translated = data.data.translations[0].translatedText;
-      showSubtitle(translated);
-    } catch (error) {
-      console.error("Translation error:", error);
+function storageGet(keys) {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(keys, (result) => resolve(result || {}));
+  });
+}
+
+function storageSet(items) {
+  return new Promise((resolve) => {
+    chrome.storage.local.set(items, () => resolve());
+  });
+}
+
+function openCacheDb() {
+  if (idbPromise) return idbPromise;
+  idbPromise = new Promise((resolve) => {
+    if (!window.indexedDB) {
+      resolve(null);
+      return;
     }
+    const request = indexedDB.open(IDB_NAME, IDB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(IDB_SUBTITLE_STORE)) {
+        const store = db.createObjectStore(IDB_SUBTITLE_STORE, { keyPath: 'key' });
+        store.createIndex('ts', 'ts');
+      }
+      if (!db.objectStoreNames.contains(IDB_TRANSLATION_STORE)) {
+        const store = db.createObjectStore(IDB_TRANSLATION_STORE, { keyPath: 'key' });
+        store.createIndex('ts', 'ts');
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => resolve(null);
+  });
+  return idbPromise;
+}
+
+async function idbGet(storeName, key) {
+  const db = await openCacheDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const req = store.get(key);
+    req.onsuccess = () => resolve(req.result || null);
+    req.onerror = () => resolve(null);
+  });
+}
+
+async function idbSet(storeName, key, value) {
+  const db = await openCacheDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    const payload = { ...value, key };
+    const req = store.put(payload);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => resolve(false);
+  });
+}
+
+async function idbDelete(storeName, key) {
+  const db = await openCacheDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    const req = store.delete(key);
+    req.onsuccess = () => resolve(true);
+    req.onerror = () => resolve(false);
+  });
+}
+
+function scheduleIdbPrune(storeName, maxEntries) {
+  if (!window.indexedDB) return;
+  if (idbPruneTimers.has(storeName)) return;
+  idbPruneTimers.set(storeName, setTimeout(async () => {
+    idbPruneTimers.delete(storeName);
+    const db = await openCacheDb();
+    if (!db) return;
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    const countReq = store.count();
+    countReq.onsuccess = () => {
+      let count = countReq.result || 0;
+      if (count <= maxEntries) return;
+      const index = store.index('ts');
+      const cursorReq = index.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor || count <= maxEntries) return;
+        cursor.delete();
+        count -= 1;
+        cursor.continue();
+      };
+    };
+  }, 1000));
+}
+
+function buildSubtitleCacheKey(videoId, targetLang, isTranslated) {
+  if (!videoId) return '';
+  if (isTranslated) {
+    const lang = normalizeLang(targetLang || 'ckb') || 'auto';
+    return `${videoId}|t:${lang}`;
+  }
+  return `${videoId}|raw`;
+}
+
+async function loadSubtitleCacheEntry(cacheKey) {
+  if (!cacheKey) return null;
+  const mem = subtitleMemoryCache.get(cacheKey);
+  if (mem && Date.now() - mem.ts < SUBTITLE_CACHE_TTL_MS) {
+    return mem;
+  }
+  try {
+    const entry = await idbGet(IDB_SUBTITLE_STORE, cacheKey);
+    if (entry && Array.isArray(entry.subtitles)) {
+      if (Date.now() - entry.ts < SUBTITLE_CACHE_TTL_MS) {
+        subtitleMemoryCache.set(cacheKey, entry);
+        return entry;
+      }
+      await idbDelete(IDB_SUBTITLE_STORE, cacheKey);
+    }
+  } catch {
+  }
+  return null;
+}
+
+async function getSubtitleCache(videoId, targetLang) {
+  if (!videoId) return null;
+  const translatedKey = buildSubtitleCacheKey(videoId, targetLang, true);
+  const translated = await loadSubtitleCacheEntry(translatedKey);
+  if (translated) return translated;
+  const rawKey = buildSubtitleCacheKey(videoId, targetLang, false);
+  return await loadSubtitleCacheEntry(rawKey);
+}
+
+async function saveSubtitleCache(videoId, targetLang, subtitlesList, isTranslated) {
+  if (!videoId || !Array.isArray(subtitlesList) || subtitlesList.length === 0) return;
+  const approxChars = subtitlesList.reduce((sum, item) => sum + ((item?.text || '').length), 0);
+  if (approxChars > SUBTITLE_CACHE_MAX_CHARS) return;
+  const cacheKey = buildSubtitleCacheKey(videoId, targetLang, !!isTranslated);
+  if (!cacheKey) return;
+  const entry = {
+    ts: Date.now(),
+    isTranslated: !!isTranslated,
+    subtitles: subtitlesList
+  };
+  subtitleMemoryCache.set(cacheKey, entry);
+  try {
+    const stored = await idbSet(IDB_SUBTITLE_STORE, cacheKey, entry);
+    if (stored) {
+      scheduleIdbPrune(IDB_SUBTITLE_STORE, SUBTITLE_CACHE_MAX_ENTRIES);
+      return;
+    }
+  } catch {
+  }
+}
+
+function queueSubtitleCacheSave(videoId, targetLang, subtitlesList, isTranslated) {
+  if (!videoId || !Array.isArray(subtitlesList) || subtitlesList.length === 0) return;
+  void saveSubtitleCache(videoId, targetLang, subtitlesList, isTranslated);
+}
+
+function buildFrontendMastersCacheId(courseSlug, pathname, previewKey) {
+  if (previewKey) {
+    return `fm:preview:${previewKey}`;
+  }
+  if (courseSlug && pathname) {
+    return `fm:${courseSlug}:${pathname}`;
+  }
+  return '';
+}
+
+function buildUdemyCacheId(courseId, lectureId, previewVideoId) {
+  if (previewVideoId) {
+    return `udemy:${courseId || 'preview'}:preview:${previewVideoId}`;
+  }
+  if (courseId && lectureId) {
+    return `udemy:${courseId}:${lectureId}`;
+  }
+  if (courseId) {
+    return `udemy:${courseId}`;
+  }
+  return '';
+}
+
+function buildTranslationCacheStorageKey(videoId) {
+  if (!videoId) return '';
+  const source = normalizeLang(settings.Fromlanguagevalue || 'auto');
+  const target = normalizeLang(settings.Tolanguagevalue || 'ckb');
+  return `${TRANSLATION_CACHE_STORAGE_PREFIX}${videoId}:${source}:${target}`;
+}
+
+function resetPersistentTranslationCache() {
+  persistentTranslationKey = null;
+  persistentTranslationStorageKey = null;
+  persistentTranslationMap.clear();
+  if (persistentTranslationSaveTimer) {
+    clearTimeout(persistentTranslationSaveTimer);
+    persistentTranslationSaveTimer = null;
+  }
+}
+
+function primeTranslationCacheFromPersistent() {
+  if (!persistentTranslationMap || persistentTranslationMap.size === 0) return;
+  for (const [text, translated] of persistentTranslationMap.entries()) {
+    const key = getTranslationCacheKey(text);
+    translationCache.set(key, { status: 'resolved', value: translated });
+  }
+}
+
+async function ensurePersistentTranslationCache(videoId) {
+  const key = buildTranslationCacheStorageKey(videoId);
+  if (!key) return;
+  if (key !== persistentTranslationStorageKey) {
+    persistentTranslationStorageKey = key;
+    persistentTranslationMap.clear();
+  }
+  if (key === persistentTranslationKey) return;
+  let loaded = false;
+  try {
+    const entry = await idbGet(IDB_TRANSLATION_STORE, key);
+    if (entry && entry.entries && Date.now() - entry.ts < TRANSLATION_CACHE_TTL_MS) {
+      for (const [text, translated] of Object.entries(entry.entries)) {
+        if (translated) persistentTranslationMap.set(text, translated);
+      }
+      primeTranslationCacheFromPersistent();
+      loaded = true;
+    }
+    if (entry && !loaded) {
+      await idbDelete(IDB_TRANSLATION_STORE, key);
+    }
+  } catch {
+  }
+  persistentTranslationKey = loaded ? key : null;
+}
+
+function getPersistentTranslation(text) {
+  if (!text) return null;
+  return persistentTranslationMap.get(text) || null;
+}
+
+function setPersistentTranslation(text, translated) {
+  if (!text || !translated) return;
+  persistentTranslationMap.set(text, translated);
+  while (persistentTranslationMap.size > TRANSLATION_CACHE_MAX_ENTRIES) {
+    const oldestKey = persistentTranslationMap.keys().next().value;
+    if (!oldestKey) break;
+    persistentTranslationMap.delete(oldestKey);
+  }
+}
+
+function schedulePersistentTranslationSave() {
+  if (!persistentTranslationStorageKey) return;
+  if (persistentTranslationSaveTimer) return;
+  persistentTranslationSaveTimer = setTimeout(async () => {
+    persistentTranslationSaveTimer = null;
+    try {
+      const entries = Object.fromEntries(persistentTranslationMap.entries());
+      const stored = await idbSet(IDB_TRANSLATION_STORE, persistentTranslationStorageKey, { ts: Date.now(), entries });
+      if (stored) {
+        scheduleIdbPrune(IDB_TRANSLATION_STORE, TRANSLATION_CACHE_MAX_KEYS);
+        return;
+      }
+    } catch {
+    }
+  }, 1500);
+}
+
+// ==================== AI Proxy Fetch ====================
+// Proxy AI requests through background script to bypass CORS
+// Ping background to wake up service worker if needed
+async function pingBackground() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: 'PING' }, (response) => {
+      resolve(!!response);
+    });
+    // Timeout after 500ms
+    setTimeout(() => resolve(false), 500);
+  });
+}
+
+async function proxyFetch(endpoint, options = {}) {
+  // console.log('[Content] Proxy fetch:', endpoint);
+  // console.log('[Content] Method:', options?.method || 'GET');
+  // console.log('[Content] Body preview:', options?.body?.substring(0, 200) || 'no body');
+
+  // Check if chrome.runtime is available
+  if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+    console.error('[Content] chrome.runtime not available');
+    throw new Error('Extension runtime not available. Please reload the extension.');
   }
 
- // So I extracted Used API from a program APK in Android Using Nox emulator and BurbSuite And Create PHP Code To Use It On My WEB SERVER
- // & YA It Worked Until The SERVER was banned by Google
- // Honasly it wasn't banned, but it needed a captcha because I used or I mean sent, a lot of translation requests
- // & Yes Since it is server & Have direct Public IP a captcha like applied
- // & So My Code Can't bypass Captcha
+  // Validate endpoint
+  if (!endpoint || typeof endpoint !== 'string') {
+    console.error('[Content] Invalid endpoint:', endpoint);
+    throw new Error('Invalid endpoint URL');
+  }
+
+  // Try to ping background first to wake up service worker (MV3)
+  await pingBackground();
+
+  return new Promise((resolve, reject) => {
+    chrome.runtime.sendMessage(
+      { type: 'AI_FETCH', payload: { endpoint, options } },
+      (response) => {
+        if (chrome.runtime.lastError) {
+          console.error('[Content] Runtime error:', chrome.runtime.lastError);
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        if (!response) {
+          console.error('[Content] No response from background');
+          reject(new Error('No response from background'));
+          return;
+        }
+        if (!response.success) {
+          console.error('[Content] Background error:', response.error);
+          reject(new Error(response.error || 'Proxy fetch failed'));
+          return;
+        }
+        // console.log('[Content] Proxy response:', response.status, response.statusText);
+        // Create a mock Response object
+        resolve({
+          ok: response.ok !== undefined ? response.ok : (response.status >= 200 && response.status < 300),
+          status: response.status,
+          statusText: response.statusText,
+          text: () => Promise.resolve(response.text),
+          json: () => {
+            try {
+              return Promise.resolve(JSON.parse(response.text));
+            } catch (e) {
+              return Promise.reject(new Error('Invalid JSON'));
+            }
+          }
+        });
+      }
+    );
+  });
+}
+
+function getStatusLanguage() {
+  const lang = normalizeLang(settings.Tolanguagevalue);
+  if (lang === 'ar' || lang === 'ckb') return lang;
+  return 'en';
+}
+
+function setSubtitleStatusReason(reason) {
+  subtitleStatusReason = reason || null;
+}
+
+function getSubtitleStatusMessage(reason) {
+  const lang = getStatusLanguage();
+  const messages = {
+    en: {
+      noCaptions: 'Subtitles are not available for this video.',
+      rateLimited: 'Subtitles are temporarily unavailable. Please try again later.',
+      network: 'Subtitles are not available right now due to a network issue.',
+      unavailable: 'Subtitles are not available right now.'
+    },
+    ar: {
+      noCaptions: 'الترجمة غير متاحة لهذا الفيديو.',
+      rateLimited: 'الترجمة غير متاحة مؤقتًا. الرجاء المحاولة لاحقًا.',
+      network: 'الترجمة غير متاحة الآن بسبب مشكلة في الشبكة.',
+      unavailable: 'الترجمة غير متاحة الآن.'
+    },
+    ckb: {
+      noCaptions: 'وەرگێڕان بۆ ئەم ڤیدیۆیە بەردەست نییە.',
+      rateLimited: 'وەرگێڕان کاتێکی کەم بەردەست نییە. تکایە دواتر هەوڵ بدەوە.',
+      network: 'وەرگێڕان ئێستا بەهۆی کێشەی تۆڕەوە بەردەست نییە.',
+      unavailable: 'وەرگێڕان ئێستا بەردەست نییە.'
+    }
+  };
+  const dict = messages[lang] || messages.en;
+  return dict[reason] || dict.unavailable;
+}
+function applyTextDirection(element) {
+  if (!element) return;
+  element.style.direction = isRtlLang(settings.Tolanguagevalue) ? 'rtl' : 'ltr';
+}
+function getCurrentVideoSrc() {
+  const video = (activeVideo && activeVideo.isConnected) ? activeVideo : document.querySelector('video');
+  return video?.currentSrc || video?.src || null;
+}
+function getActiveVideoElement() {
+  return (activeVideo && activeVideo.isConnected) ? activeVideo : document.querySelector('video');
+}
+function getSubtitleSnapshot() {
+  if (!subtitles || subtitles.length == 0) return null;
+  return subtitles.map((item) => ({
+    start: item.start,
+    end: item.end,
+    text: item.text
+  }));
+}
+function getCurrentSubtitleContext() {
+  const video = getActiveVideoElement();
+  if (!video || !subtitles || subtitles.length === 0) return null;
+  const currentTime = video.currentTime;
+  for (let i = 0; i < subtitles.length; i++) {
+    const item = subtitles[i];
+    if (item && currentTime >= item.start && currentTime <= item.end) {
+      return {
+        current: item,
+        previous: subtitles[i - 1] || null,
+        next: subtitles[i + 1] || null,
+        index: i,
+        total: subtitles.length
+      };
+    }
+  }
+  return null;
+}
+
+window.addEventListener('message', (event) => {
+  if (event.source !== window) return;
+  const data = event.data;
+  if (!data || data.type !== TIMEDTEXT_EVENT_TYPE) return;
+  if (!data.url) return;
+  const videoId = data.videoId || extractVideoIdFromTimedtextUrl(data.rawUrl || data.url);
+  timedtextState = {
+    url: data.url,
+    rawUrl: data.rawUrl || data.url,
+    videoId: videoId || '',
+    ts: data.ts || Date.now(),
+    cachedText: data.cachedText || timedtextState.cachedText || null
+  };
+});
+
+
+// Not Tested But Shoud Work It use Google Translation Api NEED GOOGLE Cloud Console Sine i am in Iraq i Can't Use it WOW Whyy??? 
+async function PAGItranslate(text, targetLang = 'ckb', sourceLang = 'auto') {
+  try {
+    if (!settings.PAG_API_KEY) return null;
+    const res = await fetch(`https://translation.googleapis.com/language/translate/v2?key=${encodeURIComponent(settings.PAG_API_KEY)}`, {
+      method: "POST",
+      body: JSON.stringify({
+        q: text,
+        source: sourceLang,
+        target: targetLang,
+        format: "text"
+      }),
+      headers: {
+        "Content-Type": "application/json"
+      }
+    });
+
+    const data = await res.json();
+    const translated = data?.data?.translations?.[0]?.translatedText;
+    if (translated) {
+      return translated;
+    }
+    console.warn("Translation failed: Invalid API response");
+    return null;
+  } catch (error) {
+    console.error("Translation error:", error);
+    return null;
+  }
+}
+
+// So I extracted Used API from a program APK in Android Using Nox emulator and BurbSuite And Create PHP Code To Use It On My WEB SERVER
+// & YA It Worked Until The SERVER was banned by Google
+// Honasly it wasn't banned, but it needed a captcha because I used or I mean sent, a lot of translation requests
+// & Yes Since it is server & Have direct Public IP a captcha like applied
+// & So My Code Can't bypass Captcha
 
 // This PHP Code API & Function to Use
 
@@ -86,7 +617,7 @@ let subtitles = null;
 // ];
 //               echo json_encode($response, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
 //             }
- 
+
 //         } else {
 //             // print 'Enter the text to translate it';
 //             echo json_encode([ 'status' => 'false','error' => 'Enter the text to translate it'], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
@@ -119,31 +650,233 @@ let subtitles = null;
 // }
 
 
-  async function FAGtranslate(text, targetLang = 'ckb', sourceLang = 'auto') {
-    try {
-      const response = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sourceLang}&tl=${targetLang}&dt=t&q=${encodeURIComponent(text)}`);
-      const data = await response.json();
-      if (data && data[0] && data[0][0] && data[0][0][0]) {
-        const translatedText = data[0][0][0];
-        showSubtitle(translatedText);
-      } else {
-        console.warn('Translation failed: Maybe Your IP bannded');
-      }
-    } catch (error) {
-      console.error('Error:', error);
+async function FAGtranslate(text, targetLang = 'ckb', sourceLang = 'auto') {
+  try {
+    const response = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=${sourceLang}&tl=${targetLang}&dt=t&q=${encodeURIComponent(text)}`);
+    const data = await response.json();
+    if (data && data[0] && data[0][0] && data[0][0][0]) {
+      const translatedText = data[0][0][0];
+      return translatedText;
+    } else {
+      console.warn('Translation failed: Maybe Your IP bannded');
+    }
+  } catch (error) {
+    console.error('Error:', error);
+  }
+  return null;
+}
+function isArabicScript(text) {
+  if (!text) return false;
+  // Arabic script ranges (includes Persian/Kurdish Sorani)
+  return /[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/.test(text);
+}
+
+function isMostlyLatin(text) {
+  if (!text) return false;
+  const latin = text.match(/[A-Za-z]/g)?.length || 0;
+  const arabic = text.match(/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/g)?.length || 0;
+  return latin > 0 && latin >= arabic * 3;
+}
+
+async function translateText(text, targetLang = 'ckb', sourceLang = 'auto') {
+  if (!text) return null;
+  const normalizedTarget = normalizeLang(targetLang || 'ckb');
+  const normalizedSource = normalizeLang(sourceLang || 'auto');
+
+  // If source and target are the same, skip translation
+  if (normalizedTarget && normalizedSource && normalizedTarget === normalizedSource) {
+    return text;
+  }
+
+  // Heuristic: avoid re-translating Arabic-script text into Arabic-script targets
+  if (normalizedTarget && ['ckb', 'ar', 'fa', 'ur'].includes(normalizedTarget) && isArabicScript(text)) {
+    return text;
+  }
+
+  // Heuristic: avoid re-translating Latin text into English when already Latin-heavy
+  if (normalizedTarget === 'en' && isMostlyLatin(text)) {
+    return text;
+  }
+
+  if (settings.PAG_API_KEY) {
+    return await PAGItranslate(text, targetLang, sourceLang);
+  }
+  return await FAGtranslate(text, targetLang, sourceLang);
+}
+
+function getTranslationCacheKey(text) {
+  const source = normalizeLang(settings.Fromlanguagevalue || 'auto');
+  const target = normalizeLang(settings.Tolanguagevalue || 'ckb');
+  return `${source}|${target}|${text}`;
+}
+
+function clearTranslationState() {
+  for (const entry of translationCache.values()) {
+    if (entry?.status === 'pending' && typeof entry.resolve === 'function') {
+      entry.resolve(null);
     }
   }
- /// Show Subtitle & Style ///
+  translationCache.clear();
+  translationQueue.length = 0;
+  translationGeneration++;
+}
+
+function processTranslationQueue() {
+  while (translationInFlight < TRANSLATION_CONCURRENCY && translationQueue.length > 0) {
+    const task = translationQueue.shift();
+    task();
+  }
+}
+
+function enqueueTranslation(text) {
+  const normalized = normalizeSubtitleText(text);
+  if (!normalized) return null;
+
+  const persisted = getPersistentTranslation(normalized);
+  if (persisted) {
+    const persistedKey = getTranslationCacheKey(normalized);
+    translationCache.set(persistedKey, { status: 'resolved', value: persisted });
+    return persisted;
+  }
+
+  const key = getTranslationCacheKey(normalized);
+  const existing = translationCache.get(key);
+
+  if (existing) {
+    if (existing.status === 'resolved') return existing.value;
+    if (existing.status === 'pending') return existing.promise;
+    if (existing.status === 'failed' && Date.now() - existing.lastAttempt < TRANSLATION_RETRY_MS) {
+      return null;
+    }
+  }
+
+  let resolvePromise;
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+  });
+  const gen = translationGeneration;
+
+  translationCache.set(key, { status: 'pending', promise, resolve: resolvePromise, lastAttempt: Date.now() });
+
+  translationQueue.push(async () => {
+    translationInFlight++;
+    try {
+      if (gen !== translationGeneration) {
+        resolvePromise(null);
+        return;
+      }
+      const translated = await translateText(normalized, settings.Tolanguagevalue, settings.Fromlanguagevalue);
+      if (gen !== translationGeneration) {
+        resolvePromise(null);
+        return;
+      }
+       if (translated) {
+        translationCache.set(key, { status: 'resolved', value: translated });
+        setPersistentTranslation(normalized, translated);
+        schedulePersistentTranslationSave();
+        resolvePromise(translated);
+      } else {
+        translationCache.set(key, { status: 'failed', value: null, lastAttempt: Date.now() });
+        resolvePromise(null);
+      }
+    } catch (error) {
+      if (gen === translationGeneration) {
+        translationCache.set(key, { status: 'failed', value: null, lastAttempt: Date.now() });
+      }
+      resolvePromise(null);
+    } finally {
+      translationInFlight--;
+      processTranslationQueue();
+    }
+  });
+
+  processTranslationQueue();
+  return promise;
+}
+
+function getCachedTranslation(text) {
+  const normalized = normalizeSubtitleText(text);
+  if (!normalized) return null;
+  const key = getTranslationCacheKey(normalized);
+  const entry = translationCache.get(key);
+  if (entry?.status === 'resolved') {
+    return entry.value;
+  }
+  return null;
+}
+
+function prefetchTranslations(list, startIndex) {
+  if (!list || list.length === 0) return;
+  const safeStart = Math.max(0, startIndex);
+  const end = Math.min(list.length, safeStart + TRANSLATION_LOOKAHEAD);
+  for (let i = safeStart; i < end; i++) {
+    const text = list[i]?.text;
+    if (text) {
+      enqueueTranslation(text);
+    }
+  }
+}
+
+function showNoSubtitlesMessage() {
+  if (statusMessageShown) return;
+  statusMessageShown = true;
+  const message = getSubtitleStatusMessage(subtitleStatusReason);
+  showSubtitle(message);
+  setSubtitleStatusReason(null);
+}
+/// Show Subtitle & Style ///
 
 function getFont() {
+  if (settings.FONT_SIZE) {
+    return Promise.resolve(`${settings.FONT_SIZE}px`);
+  }
   return new Promise((resolve) => {
     chrome.storage.local.get("FONT_SIZE", (result) => {
-      if (result?.FONT_SIZE) {
-        resolve(`${result.FONT_SIZE}px`);
-      } else {
-        resolve(`18px`);
-      }
+      settings.FONT_SIZE = normalizeFontSize(result?.FONT_SIZE);
+      resolve(`${settings.FONT_SIZE}px`);
     });
+  });
+}
+
+function setNativeYouTubeCaptionsHidden(hidden) {
+  if (!window.location.hostname.includes('youtube.com')) return;
+  const styleId = 'ks-hide-native-cc';
+  const existing = document.getElementById(styleId);
+  if (!hidden) {
+    if (existing) existing.remove();
+    // Remove direct hiding as well
+    document.querySelectorAll('.ytp-caption-window, .caption-window').forEach(el => {
+      el.style.display = '';
+      el.style.visibility = '';
+      el.style.opacity = '';
+    });
+    return;
+  }
+  if (existing) return;
+  const style = document.createElement('style');
+  style.id = styleId;
+  // Hide original YouTube subtitles - use multiple selectors to ensure
+  style.textContent = `
+    /*Hide all original translation windows*/
+    .ytp-caption-window:not(#ckb-subtitle),
+    .caption-window:not(#ckb-subtitle),
+    .ytp-caption-window-container .ytp-caption-window:not(#ckb-subtitle) {
+      display: none !important;
+      visibility: hidden !important;
+      opacity: 0 !important;
+    }
+    /* Make sure the add-on translation is displayed */
+    #ckb-subtitle {
+      display: block !important;
+      visibility: visible !important;
+      opacity: 1 !important;
+    }
+  `;
+  (document.head || document.documentElement).appendChild(style);
+
+  // Direct hiding of currently existing items
+  document.querySelectorAll('.ytp-caption-window:not(#ckb-subtitle), .caption-window:not(#ckb-subtitle)').forEach(el => {
+    el.style.display = 'none';
   });
 }
 // chrome.storage.local.get IS asynchronously So the code runs BEFORE fontSize is updated 
@@ -152,7 +885,6 @@ async function showSubtitle(text) {
   let subtitleBox = document.getElementById("ckb-subtitle");
   let fontSize = await getFont();
 
-  console.log(fontSize)
 
   // FRONTEND MASTERS Subtitle Style //
   if (hostname.includes('frontendmasters.com')) {
@@ -173,12 +905,7 @@ async function showSubtitle(text) {
       subtitleBox.style.textAlign = "center";
       subtitleBox.style.pointerEvents = "none";
       subtitleBox.style.unicodeBidi = "embed";
-
-      if (settings.Tolanguagevalue === 'ku' || settings.Tolanguagevalue === 'fr' || settings.Tolanguagevalue === 'ar') {
-        subtitleBox.style.direction = "rtl";
-      } else {
-        subtitleBox.style.direction = "ltr";
-      }
+      applyTextDirection(subtitleBox);
     }
 
     const container = document.querySelector(".vjs-text-track-display") || document.querySelector(".FMPlayer2-VideoContainer") || document.body;
@@ -187,18 +914,48 @@ async function showSubtitle(text) {
     }
 
     container.appendChild(subtitleBox);
+    applyTextDirection(subtitleBox);
+    applyTextDirection(subtitleBox);
     subtitleBox.innerText = text;
 
   }
   // YOUTUBE Subtitle Style //
   else if (hostname.includes('youtube.com')) {
-    const container = document.querySelector('.ytp-caption-window-container');
-    if (!container) return;
+    const isHoverPage = !getWatchPageVideoId();
+    const inlinePreviewRoot = isHoverPage ? getInlinePreviewPlayerRoot() : null;
+    const videoEl = (activeVideo && activeVideo.isConnected) ? activeVideo : (inlinePreviewRoot?.querySelector('video') || document.querySelector('video'));
+    const playerRoot = inlinePreviewRoot || videoEl?.closest('.html5-video-player') || null;
+    let playerCaptionContainer = playerRoot?.querySelector('.ytp-caption-window-container') || null;
+    if (isHoverPage && playerRoot && !playerCaptionContainer) {
+      playerCaptionContainer = document.createElement('div');
+      playerCaptionContainer.className = 'ytp-caption-window-container kcfs-preview-caption-container';
+      playerCaptionContainer.style.position = 'absolute';
+      playerCaptionContainer.style.left = '0';
+      playerCaptionContainer.style.top = '0';
+      playerCaptionContainer.style.right = '0';
+      playerCaptionContainer.style.bottom = '0';
+      playerCaptionContainer.style.pointerEvents = 'none';
+      playerCaptionContainer.style.zIndex = '2147483647';
+      playerRoot.appendChild(playerCaptionContainer);
+    }
+    const hoverContainer = isHoverPage ? getHoverSubtitleContainer() : null;
+    let container = playerCaptionContainer || hoverContainer || playerRoot || videoEl?.parentElement || document.querySelector('.ytp-caption-window-container');
+    const isPreview = isHoverPage;
+    if (container) {
+      const style = window.getComputedStyle(container);
+      if (style && style.position === 'static') {
+        container.style.position = 'relative';
+      }
+    }
+    if (!container) {
+      console.error('[KCFS] No suitable container found for subtitles');
+      return;
+    }
 
     if (!subtitleBox) {
       subtitleBox = document.createElement('div');
       subtitleBox.id = 'ckb-subtitle';
-      subtitleBox.className = 'caption-window ytp-caption-window-bottom';
+      subtitleBox.className = isPreview ? 'kcfs-preview-subtitle' : 'ytp-caption-window caption-window ytp-caption-window-bottom';
       subtitleBox.setAttribute('tabindex', '0');
       subtitleBox.setAttribute('draggable', 'true');
       subtitleBox.style.touchAction = 'none';
@@ -208,15 +965,16 @@ async function showSubtitle(text) {
       subtitleBox.style.maxWidth = '90%';
       subtitleBox.style.marginLeft = '0';
       subtitleBox.style.transform = 'translateX(-50%)';
-      subtitleBox.style.bottom = '2%';
-      subtitleBox.style.zIndex = '10';
+      subtitleBox.style.bottom = isPreview ? '8%' : '2%';
+      subtitleBox.style.zIndex = '9999';
       subtitleBox.style.position = 'absolute';
-
-      if (settings.Tolanguagevalue === 'ku' || settings.Tolanguagevalue === 'fr' || settings.Tolanguagevalue === 'ar') {
-        subtitleBox.style.direction = "rtl";
-      } else {
-        subtitleBox.style.direction = "ltr";
-      }
+      subtitleBox.style.unicodeBidi = 'embed';
+      subtitleBox.style.pointerEvents = 'none';
+      subtitleBox.style.display = 'block';
+      subtitleBox.style.visibility = 'visible';
+      subtitleBox.style.opacity = '1';
+      subtitleBox.dataset.preview = isPreview ? '1' : '0';
+      applyTextDirection(subtitleBox);
       // The Style Taked From Orginal YOUTUBE Subtitles
       const spanCaptionsText = document.createElement('span');
       spanCaptionsText.className = 'captions-text';
@@ -241,54 +999,73 @@ async function showSubtitle(text) {
       spanCaptionsText.appendChild(visualLine);
       subtitleBox.appendChild(spanCaptionsText);
       container.appendChild(subtitleBox);
+      // console.log('[KCFS] Subtitle box created and added to container');
     } else {
+      if (subtitleBox.parentElement !== container) {
+        container.appendChild(subtitleBox);
+      }
       const captionBox = subtitleBox.querySelector('.ytp-caption-segment');
       if (captionBox) {
         captionBox.innerText = text;
+        if (window.__kcfsDebugSubtitle) {
+          // console.log('[KCFS] Subtitle updated:', text.substring(0, 50));
+        }
+      }
+      applyTextDirection(subtitleBox);
+      if (subtitleBox.dataset.preview !== (isPreview ? '1' : '0')) {
+        subtitleBox.dataset.preview = isPreview ? '1' : '0';
+        subtitleBox.style.bottom = isPreview ? '8%' : '2%';
+        subtitleBox.className = isPreview ? 'kcfs-preview-subtitle' : 'ytp-caption-window caption-window ytp-caption-window-bottom';
       }
     }
+    if (isPreview) {
+      subtitleBox.style.setProperty('left', '50%', 'important');
+      subtitleBox.style.setProperty('transform', 'translateX(-50%)', 'important');
+      subtitleBox.style.setProperty('max-width', '92%', 'important');
+      subtitleBox.style.setProperty('z-index', '2147483647', 'important');
+      subtitleBox.style.setProperty('bottom', '8%', 'important');
+      subtitleBox.style.setProperty('display', 'block', 'important');
+      subtitleBox.style.setProperty('visibility', 'visible', 'important');
+      subtitleBox.style.setProperty('opacity', '1', 'important');
+    }
   } else if (hostname.includes('udemy.com')) { //  Change .captions-display--captions-container--PqdGQ, because it is not static and cannot be trusted, so maybee class name that remains stable
-  const container = document.querySelector('[class*="captions-display--captions-container"]') || document.body; 
+    const container = document.querySelector('[class*="captions-display--captions-container"]') || document.body;
 
-  if (!container) return;
-  if (!subtitleBox) {
-    subtitleBox = document.createElement('div');
-    subtitleBox.id = 'ckb-subtitle';
-    subtitleBox.setAttribute('data-purpose', 'custom-caption-text');
+    if (!container) return;
+    if (!subtitleBox) {
+      subtitleBox = document.createElement('div');
+      subtitleBox.id = 'ckb-subtitle';
+      subtitleBox.setAttribute('data-purpose', 'custom-caption-text');
 
-    subtitleBox.style.fontSize = fontSize;
-    subtitleBox.style.opacity = "0.75";
-    subtitleBox.style.color = "#ffffff";
-    subtitleBox.style.background = "rgba(0,0,0,0.6)";
-    subtitleBox.style.padding = "8px 16px";
-    subtitleBox.style.borderRadius = "6px";
-    subtitleBox.style.margin = "8px auto";
-    subtitleBox.style.textAlign = "center";
-    subtitleBox.style.maxWidth = "90%";
-    subtitleBox.style.pointerEvents = "none";
-    subtitleBox.style.unicodeBidi = "embed";
+      subtitleBox.style.fontSize = fontSize;
+      subtitleBox.style.opacity = "0.75";
+      subtitleBox.style.color = "#ffffff";
+      subtitleBox.style.background = "rgba(0,0,0,0.6)";
+      subtitleBox.style.padding = "8px 16px";
+      subtitleBox.style.borderRadius = "6px";
+      subtitleBox.style.margin = "8px auto";
+      subtitleBox.style.textAlign = "center";
+      subtitleBox.style.maxWidth = "90%";
+      subtitleBox.style.pointerEvents = "none";
+      subtitleBox.style.unicodeBidi = "embed";
+      applyTextDirection(subtitleBox);
 
-    if (settings.Tolanguagevalue === 'ku' || settings.Tolanguagevalue === 'fr' || settings.Tolanguagevalue === 'ar') {
-      subtitleBox.style.direction = "rtl";
-    } else {
-      subtitleBox.style.direction = "ltr";
+      container.appendChild(subtitleBox);
     }
 
-    container.appendChild(subtitleBox);
+    applyTextDirection(subtitleBox);
+    subtitleBox.innerText = text;
   }
-
-  subtitleBox.innerText = text;
-}
 
 }
 
 /// Show Subtitle & Style ///
 
-  async function GetpsVTT(url) {
-    const res = await fetch(url);
-    const text = await res.text();
-    return PsTTV(text);
-  }
+async function GetpsVTT(url) {
+  const res = await fetch(url);
+  const text = await res.text();
+  return PsTTV(text);
+}
 
 function PsTTV(vtt) {
   const blocks = vtt
@@ -318,46 +1095,66 @@ function PsTTV(vtt) {
 }
 
 
-  function ToSeconds(timeStr) {
-    if (typeof timeStr !== 'string' || !timeStr.includes(':')) {
-        console.error(`Invalid time format: ${timeStr}`);
-        return 0;
-    }
-    const parts = timeStr.split(':');
-    let h = 0, m = 0, s = 0;
-    if (parts.length === 3) {
-        h = parseFloat(parts[0]) || 0;
-        m = parseFloat(parts[1]) || 0;
-        s = parseFloat(parts[2].replace(',', '.')) || 0;
+function ToSeconds(timeStr) {
+  if (typeof timeStr !== 'string' || !timeStr.includes(':')) {
+    console.error(`Invalid time format: ${timeStr}`);
+    return 0;
+  }
+  const parts = timeStr.split(':');
+  let h = 0, m = 0, s = 0;
+  if (parts.length === 3) {
+    h = parseFloat(parts[0]) || 0;
+    m = parseFloat(parts[1]) || 0;
+    s = parseFloat(parts[2].replace(',', '.')) || 0;
   } else if (parts.length === 2) {
-        m = parseFloat(parts[0]) || 0;
-        s = parseFloat(parts[1].replace(',', '.')) || 0;}
-    // const h = parseFloat(parts[0]) || 0;
-    // const m = parseFloat(parts[1]) || 0;
-    // const s = parseFloat(parts[2].replace(',', '.')) || 0;
-    return h * 3600 + m * 60 + s;
+    m = parseFloat(parts[0]) || 0;
+    s = parseFloat(parts[1].replace(',', '.')) || 0;
+  }
+  // const h = parseFloat(parts[0]) || 0;
+  // const m = parseFloat(parts[1]) || 0;
+  // const s = parseFloat(parts[2].replace(',', '.')) || 0;
+  return h * 3600 + m * 60 + s;
+}
+
+/// /// 
+
+async function translateAndShow(itemOrText) {
+  const rawText = typeof itemOrText === 'string' ? itemOrText : itemOrText?.text;
+  const normalized = normalizeSubtitleText(rawText);
+  if (!normalized) return;
+
+  const requestId = ++translationRequestId;
+  const cached = getCachedTranslation(normalized);
+  if (cached) {
+    showSubtitle(cached);
+    return;
   }
 
-  /// /// 
-
- async function translateAndShow(text) {
-  if (settings.PAG_API_KEY) {
-    await PAGItranslate(text, settings.Tolanguagevalue, settings.Fromlanguagevalue);
-  } else {
-    await FAGtranslate(text, settings.Tolanguagevalue, settings.Fromlanguagevalue);
+  const translated = await enqueueTranslation(normalized);
+  if (translated && requestId === translationRequestId) {
+    showSubtitle(translated);
   }
 }
 
 
 function StopACleanup() {
+  subtitleRenderSessionId++;
   if (subtitleIntervalId) {
     clearInterval(subtitleIntervalId);
     subtitleIntervalId = null;
   }
+  clearTranslationState();
+  statusMessageShown = false;
   subtitles = null;
+  subtitlesAreTranslated = false;
+  const preserveHoverVideo = !getWatchPageVideoId() && hoverVideoElement && hoverVideoElement.isConnected;
+  if (!preserveHoverVideo) {
+    activeVideo = null;
+  }
+  lastVideoSrc = null;
+  setNativeYouTubeCaptionsHidden(false);
   const oldBox = document.getElementById("ckb-subtitle");
   if (oldBox) oldBox.remove();
-  console.log("Clean up");
 }
 
 
@@ -365,39 +1162,105 @@ function StopACleanup() {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'TOGGLE_IS') {
     settings.translationEnabled = message.enabled;
+    // hide original YouTube captions when toggling translation
+    setNativeYouTubeCaptionsHidden(!!settings.translationEnabled);
+
     if (settings.translationEnabled) {
-        chrome.storage.local.get("PAG_API_KEY", (result) => {
-          if (result?.PAG_API_KEY) {
-            PAG_API_KEY =  result.PAG_API_KEY;
-          }
-        });
       Run();
+      // We don't need to press the CC button - Player API works directly
+      // reloadYouTubeSubtitles();
     } else {
+      if (window.location.hostname.includes('youtube.com')) {
+        setTimedtextForcedLanguage('');
+      }
       StopACleanup();
+      // Restore original YouTube subtitles when the plugin is turned off
+      setNativeYouTubeCaptionsHidden(false);
     }
   } else if (message.type === 'LANGUAGE_IS') {
     settings.Tolanguagevalue = message.language;
-    console.log(`Language Changed to: ${settings.Tolanguagevalue
-      
-    }`);
+    clearTranslationState();
+    resetPersistentTranslationCache();
+    applyTextDirection(document.getElementById("ckb-subtitle"));
+    if (window.location.hostname.includes('youtube.com')) {
+      setTimedtextForcedLanguage(settings.Tolanguagevalue);
+      // Hide original YouTube subtitles when changing language
+      setNativeYouTubeCaptionsHidden(true);
+      // We don't need to press the CC button - Player API works directly
+      // reloadYouTubeSubtitles();
+    }
+    // console.log(`Language Changed to: ${settings.Tolanguagevalue}`);
   } else if (message.type === 'PAG_API_KEY') {
-    if (message.enabled){
-      PAG_API_KEY =  message.PAG_API_KEY;
+    if (message.enabled) {
+      settings.PAG_API_KEY = message.PAG_API_KEY;
     } else {
-      PAG_API_KEY = null;
+      settings.PAG_API_KEY = null;
     }
   } else if (message.type === 'FONT_SIZE') {
-      if (message.Value){
+    if (message.Value !== undefined) {
+      settings.FONT_SIZE = normalizeFontSize(message.Value);
       const subtitleBox = document.getElementById("ckb-subtitle");
       if (subtitleBox) {
-      const segment = subtitleBox.querySelector(".ytp-caption-segment");
-      if (segment) {
-        segment.style.fontSize = `${message.Value}px`;
-      } else {
-        subtitleBox.style.fontSize = `${message.Value}px`;
-      }
+        const segment = subtitleBox.querySelector(".ytp-caption-segment");
+        if (segment) {
+          segment.style.fontSize = `${settings.FONT_SIZE}px`;
+        } else {
+          subtitleBox.style.fontSize = `${settings.FONT_SIZE}px`;
+        }
       }
     }
+  } else if (message.type === 'AI_TOGGLE') {
+    setAiEnabledState(!!message.enabled);
+  } else if (message.type === 'AI_OPEN_PANEL') {
+    setAiEnabledState(true);
+    toggleAiPanel(true);
+  } else if (message.type === 'AI_GET_SUBTITLES') {
+    (async () => {
+      if (!subtitles || subtitles.length === 0) {
+        await loadSubtitlesOnly();
+      }
+      sendResponse({
+        subtitles: getSubtitleSnapshot(),
+        title: document.title,
+        url: window.location.href,
+        language: settings.Tolanguagevalue
+      });
+    })();
+    return true;
+  } else if (message.type === 'AI_GET_CURRENT_SUBTITLE') {
+    (async () => {
+      if (!subtitles || subtitles.length === 0) {
+        await loadSubtitlesOnly();
+      }
+      sendResponse({
+        context: getCurrentSubtitleContext(),
+        title: document.title,
+        url: window.location.href,
+        language: settings.Tolanguagevalue
+      });
+    })();
+    return true;
+  } else if (message.type === 'AI_SHOW_SUBTITLE') {
+    if (message.text) {
+      showSubtitle(message.text);
+    }
+  } else if (message.type === 'FETCH_CAPTIONS') {
+    // Retrieve the caption using the new CaptionFetcher
+    (async () => {
+      try {
+        const fetcher = new YouTubeCaptionFetcher();
+        const videoUrl = message.videoUrl || window.location.href;
+        const result = await fetcher.fetchAllCaptions(videoUrl, message.options || {});
+        sendResponse(result);
+      } catch (error) {
+        console.error('[Content] Error fetching captions:', error);
+        sendResponse({ success: false, error: error.message });
+      }
+    })();
+    return true;
+  } else if (message.type === 'RELOAD_SUBTITLES') {
+    reloadSubtitles();
+    sendResponse({ success: true });
   }
 });
 
@@ -411,9 +1274,57 @@ function injectScriptForFM() {
   script.remove();
 }
 
-  async function getDynamicVttUrl(courseSlug, pathname) {
+function injectTimedtextListener() {
+  if (!document || document.getElementById('ks-yt_timedtext')) return;
+  const script = document.createElement('script');
+  script.id = 'ks-yt_timedtext';
+  script.src = chrome.runtime.getURL('src/caption/yt_timedtext.js');
+  (document.head || document.documentElement).appendChild(script);
+  script.remove();
+}
+
+function reloadYouTubeSubtitles(delayMs = 800) {
+  // Note: This function is no longer necessary - the Player API works directly.
+  // We keep it as a backup or for manual use only.
+  if (!window.location.hostname.includes('youtube.com')) return;
+  window.setTimeout(() => {
+    reloadSubtitles();
+    StopACleanup();
+    main();
+  }, delayMs);
+}
+
+function setTimedtextForcedLanguage(lang) {
+  const normalized = normalizeLang(lang);
   try {
-    console.log("Trying to get VTT URL...");
+    window.__kcfsTimedtextForcedLang = normalized && normalized !== 'auto' ? normalized : '';
+  } catch { }
+  window.postMessage(
+    {
+      type: TIMEDTEXT_SET_TLANG,
+      lang: normalized && normalized !== 'auto' ? normalized : ''
+    },
+    '*'
+  );
+}
+
+function setTimedtextDebug(enabled) {
+  const value = !!enabled;
+  try {
+    window.__kcfsTimedtextDebug = value;
+  } catch { }
+  window.postMessage(
+    {
+      type: TIMEDTEXT_SET_DEBUG,
+      enabled: value
+    },
+    '*'
+  );
+}
+
+async function getDynamicVttUrl(courseSlug, pathname) {
+  try {
+    // console.log("Trying to get VTT URL...");
     const pathParts = pathname.split('/').filter(p => p);
     const lessonSlug = pathParts[pathParts.length - 1];
 
@@ -432,7 +1343,7 @@ function injectScriptForFM() {
     const courseData = await response.json();
 
     const lessonData = courseData.lessonData;
-    // console.log("lessonData:", lessonData);
+    // // console.log("lessonData:", lessonData);
 
     // Convert object to array
     const lessonList = Object.values(lessonData);
@@ -466,6 +1377,755 @@ function injectScriptForFM() {
 const INNERTUBE_API_BASE = 'https://www.youtube.com/youtubei/v1';
 const INNERTUBE_API_KEY = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
 const WEB_CLIENT_VERSION = '2.20250222.10.00';
+let youTubeTranscriptApiPromise = null;
+
+function extractVideoIdFromTimedtextUrl(url) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    return parsed.searchParams.get('v') || '';
+  } catch {
+    return '';
+  }
+}
+
+function getTimedtextParam(url, key) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    return parsed.searchParams.get(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function replaceQueryParam(url, key, value) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    if (value === null || value === undefined || value === '') {
+      parsed.searchParams.delete(key);
+    } else {
+      parsed.searchParams.set(key, value);
+    }
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+function removeQueryParams(url, keys) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    keys.forEach((key) => parsed.searchParams.delete(key));
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
+
+function hasRequiredSignature(url) {
+  if (!url) return false;
+  return url.includes('signature=') || url.includes('sig=') || url.includes('lsig=');
+}
+
+function buildTlangUrl(url, lang) {
+  if (!url) return url;
+  // We don't remove the tlang if it's already there - we use the URL as is.
+  // If it's not there, we add it (this might fail due to the signature issue).
+  if (url.includes('tlang=')) {
+    return url; // YouTube/DNR has already added it
+  }
+  // Adding Tlang without removing the signature (may fail)
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}tlang=${lang}`;
+}
+
+// Check that the URL is valid for use
+function isValidTimedtextUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  if (!url.includes('api/timedtext')) return false;
+  // It must contain a signed signature or signed params
+  return hasRequiredSignature(url);
+}
+
+function parseTimedtextJson(text) {
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  const events = Array.isArray(data?.events) ? data.events : Array.isArray(data) ? data : [];
+  if (!events.length) return [];
+  const output = [];
+  for (const event of events) {
+    const segs = event?.segs || event?.segments || [];
+    const line = Array.isArray(segs)
+      ? segs.map((seg) => seg?.utf8 || seg?.text || '').join('')
+      : '';
+    if (!line.trim()) continue;
+    const start = (event?.tStartMs || event?.startMs || 0) / 1000;
+    const dur = (event?.dDurationMs || event?.durationMs || 0) / 1000;
+    output.push({
+      start,
+      end: start + dur,
+      text: line
+    });
+  }
+  return output;
+}
+
+function requestTimedtextUrl(videoId, timeoutMs = 3000) {
+  if (timedtextState.url) {
+    const knownId = timedtextState.videoId || extractVideoIdFromTimedtextUrl(timedtextState.rawUrl || timedtextState.url);
+    if (!videoId || (knownId && knownId === videoId)) {
+      return Promise.resolve({
+        url: timedtextState.url,
+        rawUrl: timedtextState.rawUrl || timedtextState.url,
+        cachedText: timedtextState.cachedText || null
+      });
+    }
+  }
+
+  return new Promise((resolve) => {
+    let done = false;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('message', handler);
+      clearTimeout(timer);
+    };
+    const handler = (event) => {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (!data || data.type !== TIMEDTEXT_EVENT_TYPE) return;
+      const candidateUrl = data.url;
+      if (!candidateUrl) return;
+      const candidateId = data.videoId || extractVideoIdFromTimedtextUrl(candidateUrl);
+      if (videoId && candidateId && candidateId !== videoId) return;
+      cleanup();
+      resolve({
+        url: candidateUrl,
+        rawUrl: data.rawUrl || candidateUrl,
+        cachedText: data.cachedText || null
+      });
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      // If we have a stored URL, we will retrieve it even if the timeout has expired.
+      if (timedtextState.url) {
+        resolve({
+          url: timedtextState.url,
+          rawUrl: timedtextState.rawUrl || timedtextState.url,
+          cachedText: timedtextState.cachedText || null,
+          timedOut: true
+        });
+      } else {
+        resolve(null);
+      }
+    }, timeoutMs);
+    window.addEventListener('message', handler);
+    window.postMessage({ type: TIMEDTEXT_REQUEST_TYPE }, '*');
+  });
+}
+
+function requestTimedtextFetch(url, timeoutMs = 4000) {
+  if (!url) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const requestId = ++timedtextFetchCounter;
+    let done = false;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      window.removeEventListener('message', handler);
+      clearTimeout(timer);
+    };
+    const handler = (event) => {
+      if (event.source !== window) return;
+      const data = event.data;
+      if (!data || data.type !== TIMEDTEXT_FETCH_RESPONSE_TYPE) return;
+      if (data.requestId !== requestId) return;
+      cleanup();
+      // Update the block status if the response contains "blocked"
+      if (data.blocked && data.blockedUntil) {
+        timedtextBlockedUntil = Math.max(timedtextBlockedUntil, data.blockedUntil);
+        setSubtitleStatusReason('rateLimited');
+      }
+      resolve({
+        ok: !!data.ok,
+        status: data.status || 0,
+        text: data.text || '',
+        blocked: !!data.blocked,
+        blockedUntil: data.blockedUntil || 0,
+        fromCache: !!data.fromCache
+      });
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(null);
+    }, timeoutMs);
+    window.addEventListener('message', handler);
+    window.postMessage(
+      {
+        type: TIMEDTEXT_FETCH_TYPE,
+        requestId,
+        url
+      },
+      '*'
+    );
+  });
+}
+
+function isGoogleBlockPage(text) {
+  if (!text) return false;
+  const lowered = String(text).toLowerCase();
+  return lowered.includes("we're sorry") || lowered.includes('automated queries') || lowered.includes('sorry...') || lowered.includes('unusual traffic');
+}
+
+// validate the response
+function isValidTimedtextResponse(text) {
+  if (!text || text.length === 0) return false;
+  if (isGoogleBlockPage(text)) return false;
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const data = JSON.parse(text);
+      return (data.events && data.events.length > 0) ||
+        (data.segments && data.segments.length > 0);
+    } catch {
+      return false;
+    }
+  }
+  if (trimmed.startsWith('WEBVTT')) return trimmed.length > 50;
+  if (trimmed.includes('<text')) return trimmed.length > 50;
+  return false;
+}
+
+const backoffTimes = [30000, 60000, 120000, 300000, 600000]; // 30s, 1m, 2m, 5m, 10m
+let backoffIndex = 0;
+
+function markTimedtextBlocked(ms = null) {
+  // If no time is specified, use exponential backoff
+  const delay = ms || backoffTimes[Math.min(backoffIndex, backoffTimes.length - 1)];
+  timedtextBlockedUntil = Date.now() + delay;
+  setSubtitleStatusReason('rateLimited');
+
+  // Increase the backoff level for the next time
+  if (!ms && backoffIndex < backoffTimes.length - 1) {
+    backoffIndex++;
+  }
+
+  if (Date.now() - timedtextLastBlockNotice > 60000) {
+    timedtextLastBlockNotice = Date.now();
+    console.warn(`[KCFS] Timedtext blocked. Backing off for ${delay / 1000}s. Retry index: ${backoffIndex}`);
+  }
+
+  // Gradually reset backoff after a period
+  setTimeout(() => {
+    if (backoffIndex > 0) backoffIndex--;
+  }, delay * 2);
+}
+
+function clearTimedtextBlock() {
+  timedtextBlockedUntil = 0;
+  backoffIndex = 0;
+  // console.log('[KCFS] Timedtext block cleared');
+}
+
+function isTimedtextBlocked() {
+  return Date.now() < timedtextBlockedUntil;
+}
+
+function parseTimedtextResponse(rawText) {
+  if (!rawText) return [];
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('{')) {
+    return parseTimedtextJson(rawText);
+  }
+  if (trimmed.startsWith('WEBVTT')) {
+    return PsTTV(rawText);
+  }
+  if (trimmed.includes('<text')) {
+    return extractSubtitlesFromXml(rawText);
+  }
+  return [];
+}
+
+function getPreferredCaptionLanguageCodes(targetLang) {
+  const lang = normalizeLang(targetLang);
+  if (!lang || lang === 'auto') return [];
+  return [lang];
+}
+
+function getCaptionTrackLabel(track) {
+  if (!track) return '';
+  if (track.name?.simpleText) return track.name.simpleText;
+  if (Array.isArray(track.name?.runs)) {
+    return track.name.runs.map((run) => run?.text || '').join('');
+  }
+  return '';
+}
+
+function selectBestTimedtextUrlFromTracks(captionTracks) {
+  if (!Array.isArray(captionTracks) || captionTracks.length === 0) return '';
+  let bestUrl = '';
+  let bestScore = -1;
+  for (const track of captionTracks) {
+    const url = track?.baseUrl;
+    if (!url) continue;
+    // The URL must be Signatured
+    if (!hasRequiredSignature(url)) continue;
+    let score = 0;
+    // Preference is given to URLs signed with Tlang
+    if (url.includes('tlang=')) score += 5;
+    if (url.includes('signature=')) score += 4;
+    // We avoid fmt=json3 because it causes problems
+    if (!url.includes('fmt=json3')) score += 2;
+    if (url.includes('pot=')) score += 1;
+    if (url.includes('c=WEB')) score += 1;
+    if (score > bestScore) {
+      bestScore = score;
+      bestUrl = url;
+    }
+  }
+  return bestUrl;
+}
+
+function scoreTimedtextUrl(url) {
+  if (!url) return 0;
+  let score = 0;
+  // Preference is given to signed URLs
+  if (url.includes('signature=')) score += 10;
+  if (url.includes('sig=')) score += 9;
+  if (url.includes('lsig=')) score += 8;
+  // We avoid fmt=json3 because it causes an empty response
+  if (url.includes('fmt=json3')) score -= 5;
+  if (url.includes('pot=')) score += 4;
+  if (url.includes('xorb=') || url.includes('xovt=') || url.includes('xobt=')) score += 1;
+  if (url.includes('c=WEB')) score += 1;
+  return score;
+}
+
+function isBetterTimedtextUrl(candidate, current) {
+  if (!candidate) return false;
+  if (!current) return true;
+  return scoreTimedtextUrl(candidate) > scoreTimedtextUrl(current);
+}
+
+function isCaptionTrackMatch(track, code) {
+  if (!track) return false;
+  const normalizedCode = normalizeLang(code);
+  if (!normalizedCode) return false;
+  const langCode = normalizeLang(track.languageCode);
+  if (langCode === normalizedCode) return true;
+  const vssId = normalizeLang(track.vssId);
+  if (vssId && (vssId.includes(`.${normalizedCode}`) || vssId.includes(`a.${normalizedCode}`))) {
+    return true;
+  }
+  const label = getCaptionTrackLabel(track).toLowerCase();
+  if (label && label.includes(normalizedCode)) return true;
+  return false;
+}
+
+function findCaptionTrack(captionTracks, preferredCodes) {
+  if (!Array.isArray(captionTracks) || captionTracks.length === 0) return null;
+  if (!Array.isArray(preferredCodes) || preferredCodes.length === 0) return null;
+  for (const code of preferredCodes) {
+    const match = captionTracks.find((track) => isCaptionTrackMatch(track, code));
+    if (match) return match;
+  }
+  return null;
+}
+
+async function getSubtitlesFromCaptionTrack(videoId, track) {
+  if (!track?.baseUrl) return [];
+  // Skip if timedtext is blocked to avoid 429 errors
+  if (isTimedtextBlocked()) {
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('Caption track fetch skipped - timedtext blocked');
+    }
+    return [];
+  }
+  const captionUrl = track.baseUrl;
+  // Try via page context first (has cookies/credentials)
+  const result = await fetchTimedtextViaPage(captionUrl);
+  if (result.subtitles.length > 0) {
+    return result.subtitles;
+  }
+  if (result.blocked) {
+    return [];
+  }
+  // Only fallback if page fetch didn't attempt or wasn't from cache
+  if (!result.attempted || (!result.fromCache && !isTimedtextBlocked())) {
+    try {
+      const headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': `https://www.youtube.com/watch?v=${videoId}`
+      };
+      const response = await fetch(captionUrl, { headers, credentials: 'include' });
+      if (response.status === 429) {
+        markTimedtextBlocked();
+        return [];
+      }
+      if (!response.ok) return [];
+      const rawText = await response.text();
+      if (isGoogleBlockPage(rawText)) {
+        markTimedtextBlocked();
+        return [];
+      }
+      return parseTimedtextResponse(rawText);
+    } catch (error) {
+      console.warn('Caption track fetch failed:', error);
+      return [];
+    }
+  }
+  return [];
+}
+
+async function fetchTimedtextViaPage(url, timeoutMs = 4000) {
+  const result = await requestTimedtextFetch(url, timeoutMs);
+  if (!result) return { subtitles: [], attempted: false };
+
+  // Handling the listener blocking situation
+  if (result.blocked) {
+    if (result.blockedUntil > timedtextBlockedUntil) {
+      timedtextBlockedUntil = result.blockedUntil;
+    }
+    return { subtitles: [], attempted: true, blocked: true, blockedUntil: result.blockedUntil };
+  }
+
+  if (result.status === 429 || isGoogleBlockPage(result.text)) {
+    markTimedtextBlocked();
+    return { subtitles: [], attempted: true, blocked: true };
+  }
+
+  // Reset backoff on success
+  if (result.ok && backoffIndex > 0) {
+    backoffIndex = Math.max(0, backoffIndex - 1);
+  }
+
+  if (result.text && window.__kcfsTimedtextDebug) {
+    // console.log('Timedtext response text (first 200 chars):', result.text.substring(0, 200));
+  }
+  if (!result.text) return { subtitles: [], attempted: true };
+  return { subtitles: parseTimedtextResponse(result.text), attempted: true, fromCache: result.fromCache };
+}
+
+async function fetchTimedtextByUrl(url) {
+  if (!url || !isValidTimedtextUrl(url)) {
+    // console.log('[KCFS] Skipping fetch - invalid URL (no signature)');
+    return [];
+  }
+
+  // Remove fmt=json3 if found because it causes an empty response
+  let cleanUrl = url;
+  if (url.includes('fmt=json3')) {
+    cleanUrl = removeQueryParams(url, ['fmt']);
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('[KCFS] Removed fmt=json3 from URL');
+    }
+  }
+
+  try {
+    const response = await fetch(cleanUrl, { credentials: 'include' });
+    if (response.status === 429) {
+      markTimedtextBlocked();
+      return [];
+    }
+    if (!response.ok) {
+      // console.log('[KCFS] Timedtext fetch failed with status:', response.status);
+      return [];
+    }
+    const rawText = await response.text();
+    if (isGoogleBlockPage(rawText)) {
+      markTimedtextBlocked();
+      return [];
+    }
+    if (!isValidTimedtextResponse(rawText)) {
+      // console.log('[KCFS] Invalid/empty timedtext response, length:', rawText?.length);
+      return [];
+    }
+    if (rawText && window.__kcfsTimedtextDebug) {
+      // console.log('[KCFS] Timedtext response (first 200 chars):', rawText.substring(0, 200));
+    }
+    return parseTimedtextResponse(rawText);
+  } catch (error) {
+    console.warn('[KCFS] Timedtext fetch failed:', error);
+  }
+  return [];
+}
+
+async function getTimedtextSubtitles(videoId, targetLang, timeoutMs = 3000, captionTracks = null) {
+  if (isTimedtextBlocked()) {
+    // console.log('[KCFS] Timedtext blocked, skipping');
+    return { subtitles: [], isTranslated: false, sourceLang: null };
+  }
+
+  const urlInfo = await requestTimedtextUrl(videoId, timeoutMs);
+  let url = urlInfo?.url || '';
+  let rawUrl = urlInfo?.rawUrl || '';
+  const cachedText = urlInfo?.cachedText || null;
+
+  // If we have cached text from YouTube's original request, use it directly
+  if (cachedText) {
+    const subtitles = parseTimedtextResponse(cachedText);
+    if (subtitles.length > 0) {
+      const existingTlang = normalizeLang(getTimedtextParam(url, 'tlang'));
+      const sourceLang = normalizeLang(getTimedtextParam(rawUrl || url, 'lang'));
+      const desiredLang = normalizeLang(targetLang);
+      // If tlang matches desired language, subtitles are already translated
+      const isTranslated = !!(existingTlang && desiredLang && existingTlang === desiredLang);
+      if (window.__kcfsTimedtextDebug) {
+        // console.log('[KCFS] Using cached timedtext response, isTranslated:', isTranslated);
+      }
+      return { subtitles, isTranslated, sourceLang };
+    }
+  }
+
+  // Verify that the returned URL is valid
+  if (url && !isValidTimedtextUrl(url)) {
+    // console.log('[KCFS] Invalid timedtext URL (no signature):', url.substring(0, 100));
+    url = '';
+    rawUrl = '';
+  }
+
+  const rawLangHint = normalizeLang(getTimedtextParam(rawUrl || url, 'lang'));
+  if (Array.isArray(captionTracks) && captionTracks.length > 0) {
+    const matchingTracks = rawLangHint
+      ? captionTracks.filter((track) => isCaptionTrackMatch(track, rawLangHint))
+      : [];
+    const bestTrackUrl = selectBestTimedtextUrlFromTracks(matchingTracks.length ? matchingTracks : captionTracks);
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('[KCFS] Timedtext track candidate:', bestTrackUrl ? bestTrackUrl.substring(0, 150) : 'none');
+    }
+    if (!url && bestTrackUrl) {
+      url = bestTrackUrl;
+      rawUrl = bestTrackUrl;
+    } else if (bestTrackUrl && isBetterTimedtextUrl(bestTrackUrl, rawUrl || url)) {
+      const bestVideoId = extractVideoIdFromTimedtextUrl(bestTrackUrl);
+      if (!videoId || !bestVideoId || bestVideoId === videoId) {
+        url = bestTrackUrl;
+        rawUrl = bestTrackUrl;
+        timedtextState = {
+          url: bestTrackUrl,
+          rawUrl: bestTrackUrl,
+          videoId: bestVideoId || videoId || '',
+          ts: Date.now()
+        };
+        if (window.__kcfsTimedtextDebug) {
+          // console.log('[KCFS] Timedtext track URL selected:', bestTrackUrl.substring(0, 150));
+        }
+      }
+    }
+  }
+
+  // If we don't have a valid URL, we don't try
+  if (!url || !isValidTimedtextUrl(url)) {
+    // console.log('[KCFS] No valid signed timedtext URL available');
+    return { subtitles: [], isTranslated: false, sourceLang: null };
+  }
+  const urlVideoId = extractVideoIdFromTimedtextUrl(rawUrl || url);
+  if (videoId && urlVideoId && urlVideoId !== videoId) {
+    return { subtitles: [], isTranslated: false };
+  }
+
+  const existingTlang = normalizeLang(getTimedtextParam(url, 'tlang'));
+  const sourceLang = normalizeLang(getTimedtextParam(rawUrl || url, 'lang'));
+  const desiredLang = normalizeLang(targetLang);
+  const originalUrl = removeQueryParams(rawUrl || url, ['tlang']);
+
+  // If tlang already matches desired language, subtitles are already translated by YouTube
+  if (existingTlang && desiredLang && existingTlang === desiredLang) {
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('Timedtext already has tlang matching target:', existingTlang);
+    }
+    // Use the URL as-is since it already has the correct tlang
+    let result = await fetchTimedtextViaPage(url);
+    if (result.subtitles.length > 0) {
+      return { subtitles: result.subtitles, isTranslated: true, sourceLang };
+    }
+    // Only fallback if not blocked and cache wasn't already used
+    if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
+      const fallback = await fetchTimedtextByUrl(url);
+      if (fallback.length > 0) {
+        return { subtitles: fallback, isTranslated: true, sourceLang };
+      }
+    }
+  }
+
+  if (sourceLang && desiredLang && sourceLang === desiredLang) {
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('Timedtext source matches target, using original URL:', originalUrl);
+    }
+    let result = await fetchTimedtextViaPage(originalUrl);
+    if (result.subtitles.length > 0) {
+      return { subtitles: result.subtitles, isTranslated: true, sourceLang };
+    }
+    // Only fallback if not blocked and cache wasn't already used
+    if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
+      const fallback = await fetchTimedtextByUrl(originalUrl);
+      if (fallback.length > 0) {
+        return { subtitles: fallback, isTranslated: true, sourceLang };
+      }
+    }
+  }
+
+  const tlangCandidates = [];
+  if (desiredLang && desiredLang !== 'auto') {
+    tlangCandidates.push(desiredLang);
+  } else if (existingTlang) {
+    tlangCandidates.push(existingTlang);
+  }
+
+  const tried = new Set();
+  for (const lang of tlangCandidates) {
+    const normalized = normalizeLang(lang);
+    if (!normalized || tried.has(normalized)) continue;
+    tried.add(normalized);
+    const translatedUrl = buildTlangUrl(rawUrl || url, normalized);
+    if (window.__kcfsTimedtextDebug) {
+      // console.log('Timedtext fetch (tlang):', translatedUrl);
+    }
+    let result = await fetchTimedtextViaPage(translatedUrl);
+    if (result.subtitles.length > 0) {
+      return { subtitles: result.subtitles, isTranslated: true, sourceLang };
+    }
+    // Only fallback if not blocked and cache wasn't already used
+    if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
+      const fallback = await fetchTimedtextByUrl(translatedUrl);
+      if (fallback.length > 0) {
+        return { subtitles: fallback, isTranslated: true, sourceLang };
+      }
+    }
+  }
+
+  if (window.__kcfsTimedtextDebug) {
+    // console.log('Timedtext fetch (original):', originalUrl);
+  }
+  let result = await fetchTimedtextViaPage(originalUrl);
+  if (result.subtitles.length > 0) {
+    return { subtitles: result.subtitles, isTranslated: false, sourceLang };
+  }
+  // Only fallback if not blocked and cache wasn't already used
+  if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
+    const fallback = await fetchTimedtextByUrl(originalUrl);
+    return { subtitles: fallback, isTranslated: false, sourceLang };
+  }
+  return { subtitles: [], isTranslated: false, sourceLang };
+}
+async function ensureYouTubeTranscriptApi() {
+  if (globalThis.YouTubeTranscriptApiJS?.YouTubeTranscriptApi) {
+    return globalThis.YouTubeTranscriptApiJS;
+  }
+  if (!youTubeTranscriptApiPromise) {
+    const url = chrome.runtime.getURL('src/caption/yt_caption.js');
+    youTubeTranscriptApiPromise = import(url).catch((error) => {
+      console.warn('Failed to load YouTubeTranscriptApiJS:', error);
+      return null;
+    });
+  }
+  await youTubeTranscriptApiPromise;
+  return globalThis.YouTubeTranscriptApiJS || null;
+}
+
+async function getYouTubeTranscriptApiSubtitles(videoId, targetLang) {
+  const api = await ensureYouTubeTranscriptApi();
+  if (!api?.YouTubeTranscriptApi) {
+    throw new Error('YouTube transcript API not available');
+  }
+
+  const preferredLangs = [];
+  const normalizedTarget = normalizeLang(targetLang);
+  if (normalizedTarget && normalizedTarget !== 'auto') {
+    preferredLangs.push(normalizedTarget);
+  }
+  const sourceLang = normalizeLang(settings.Fromlanguagevalue);
+  if (sourceLang && sourceLang !== 'auto' && !preferredLangs.includes(sourceLang)) {
+    preferredLangs.push(sourceLang);
+  }
+  ['en', 'en-US', 'en-GB'].forEach((lang) => {
+    if (!preferredLangs.includes(lang)) preferredLangs.push(lang);
+  });
+
+  const client = new api.YouTubeTranscriptApi();
+  const transcriptList = await client.list(videoId);
+  let transcript = null;
+
+  try {
+    transcript = transcriptList.findTranscript(preferredLangs);
+  } catch (error) {
+    const iterator = transcriptList[Symbol.iterator]();
+    const first = iterator.next();
+    if (!first.done) {
+      transcript = first.value;
+    }
+  }
+
+  if (!transcript) {
+    return [];
+  }
+
+  if (normalizedTarget && normalizedTarget !== 'auto' && transcript.languageCode !== normalizedTarget && transcript.isTranslatable) {
+    try {
+      transcript = transcript.translate(normalizedTarget);
+    } catch (error) {
+      console.warn('Transcript translation failed:', error);
+    }
+  }
+
+  const fetched = await transcript.fetch({ preserveFormatting: false });
+  const snippets = fetched?.snippets || fetched || [];
+  return snippets.map((snippet) => ({
+    start: snippet.start || 0,
+    end: (snippet.start || 0) + (snippet.duration || 0),
+    text: snippet.text || ''
+  })).filter((item) => item.text.trim());
+}
+
+function getYouTubeCaptionTracksFromWindow() {
+  try {
+    const playerResponse = window?.ytInitialPlayerResponse
+      || window?.ytplayer?.config?.args?.raw_player_response;
+    const tracks = playerResponse?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+    return Array.isArray(tracks) && tracks.length ? tracks : null;
+  } catch {
+    return null;
+  }
+}
+
+async function getSubtitlesFromCaptionTracks(videoId, captionTracks, lang = 'en') {
+  if (!Array.isArray(captionTracks) || captionTracks.length === 0) return [];
+  const playerData = {
+    captions: {
+      playerCaptionsTracklistRenderer: { captionTracks }
+    }
+  };
+  return getSubtitlesFromCaptions(videoId, playerData, lang);
+}
+
+function requestYouTubeCaptionTracksFromPage(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', listener);
+      clearTimeout(timer);
+      resolve(payload || null);
+    };
+    const listener = (event) => {
+      if (event.source !== window) return;
+      if (!event.data || event.data.type !== 'FROM_PAGE_SCRIPT') return;
+      const payload = event.data.payload || {};
+      if (payload.captionTracks || payload.videoID) {
+        finish(payload);
+      }
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    window.addEventListener('message', listener);
+    injectScriptForFM();
+  });
+}
+
 
 class Subtitle {
   constructor(start, dur, text) {
@@ -523,6 +2183,7 @@ async function fetchInnertube(endpoint, data) {
   };
   const url = `${INNERTUBE_API_BASE}${endpoint}?key=${INNERTUBE_API_KEY}`;
   const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(data) });
+  // console.log(response);
   if (!response.ok) throw new Error(`Status Error ${response.status}`);
   return response.json();
 }
@@ -541,7 +2202,7 @@ async function getVideoInfo(videoId) {
   const playerData = await fetchInnertube('/player', payload);
 
   if (playerData?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
-    console.log("LOGIN_REQUIRED status - trying next endpoint");
+    // console.log("LOGIN_REQUIRED status - trying next endpoint");
     const nextPayload = { ...sessionData, videoId };
     const nextData = await fetchInnertube('/next', nextPayload);
     return [playerData, nextData];
@@ -593,6 +2254,7 @@ async function getSubtitlesFromCaptions(videoId, playerData, lang = 'en') {
   const captionTracks = playerData?.captions?.playerCaptionsTracklistRenderer?.captionTracks || []; // It Is Just orginal captionTracks Provided by Video owner OR Youtube ...YouTube also has automatic translation but it is not very good for Kurdish I think 
   if (!captionTracks.length) {
     console.warn("No caption tracks found in player data");
+    setSubtitleStatusReason('noCaptions');
     return [];
   }
 
@@ -602,37 +2264,46 @@ async function getSubtitlesFromCaptions(videoId, playerData, lang = 'en') {
   }) || captionTracks[0];
 
   if (!subtitleTrack?.baseUrl) {
-    console.log("No suitable caption track found");
+    // console.log("No suitable caption track found");
     return [];
   }
 
-  const captionUrl = subtitleTrack.baseUrl.replace('&fmt=srv3', '');
+  const captionUrl = subtitleTrack.baseUrl;
 
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
     'Referer': `https://www.youtube.com/watch?v=${videoId}`,
   };
 
-  const response = await fetch(captionUrl, { headers });
+  const response = await fetch(captionUrl, { headers, credentials: 'include' });
   if (!response.ok) throw new Error(`Failed to fetch captions: ${response.status}`);
-  const xmlText = await response.text();
-
-  if (!xmlText.trim() || !xmlText.includes('<text')) {
-    throw new Error("Caption content is empty or invalid");
+  const rawText = await response.text();
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('WEBVTT')) {
+    return PsTTV(rawText);
   }
-
-  return extractSubtitlesFromXml(xmlText);
+  if (!trimmed.includes('<text')) {
+    return [];
+  }
+  return extractSubtitlesFromXml(rawText);
 }
 
 async function getTranscriptFromEngagementPanel(videoId, nextData) {
 
-    const transcriptPanel = nextData.engagementPanels.find(
+  const panels = nextData?.engagementPanels;
+  if (!Array.isArray(panels)) {
+    console.warn(` No transcript engagement panels found`);
+    return [];
+  }
+
+  const transcriptPanel = panels.find(
     (panel) =>
       panel?.engagementPanelSectionListRenderer?.panelIdentifier ===
       'engagement-panel-searchable-transcript'
   );
 
-    if (!transcriptPanel) {
+  if (!transcriptPanel) {
     console.warn(` No transcript engagement panel found`);
     return [];
   }
@@ -652,12 +2323,12 @@ async function getTranscriptFromEngagementPanel(videoId, nextData) {
   // Check for different token/params structures
   if (continuationItem?.continuationEndpoint?.continuationCommand?.token) {
     token = continuationItem.continuationEndpoint.continuationCommand.token;
-    console.log(` Found token via continuationCommand`);
+    // console.log(` Found token via continuationCommand`);
   } else if (
     continuationItem?.continuationEndpoint?.getTranscriptEndpoint?.params
   ) {
     token = continuationItem.continuationEndpoint.getTranscriptEndpoint.params;
-    console.log(` Found token via getTranscriptEndpoint`);
+    // console.log(` Found token via getTranscriptEndpoint`);
   }
 
   // Method 2: Inside sectionListRenderer
@@ -705,7 +2376,7 @@ async function getTranscriptFromEngagementPanel(videoId, nextData) {
     return [];
   }
 
-    // Call the get_transcript endpoint
+  // Call the get_transcript endpoint
   const sessionData = getSessionData();
   const transcriptPayload = {
     ...sessionData,
@@ -775,17 +2446,86 @@ async function getTranscriptFromEngagementPanel(videoId, nextData) {
 
 /// ///
 
-async function getDynamicYouTubeSubtitles(videoID, lang = 'en'){
-  try {
-    const [playerData, nextData] = await getVideoInfo(videoID);
-    if (nextData) {
-      return await getTranscriptFromEngagementPanel(videoID, nextData)
-      // console.log(getTranscriptFromEngagement)
+function findSubtitleIndexByTime(list, time, hintIndex) {
+  if (!Array.isArray(list) || list.length === 0) return -1;
+  if (Number.isInteger(hintIndex) && hintIndex >= 0 && hintIndex < list.length) {
+    let i = hintIndex;
+    let item = list[i];
+    if (item && time >= item.start && time <= item.end) return i;
+    if (item && time > item.end) {
+      while (i + 1 < list.length) {
+        const next = list[i + 1];
+        if (time < next.start) break;
+        i += 1;
+        if (time <= next.end) return i;
+      }
+    } else if (item && time < item.start) {
+      while (i - 1 >= 0) {
+        const prev = list[i - 1];
+        if (time > prev.end) break;
+        i -= 1;
+        if (time >= prev.start) return i;
+      }
     }
-    return await getSubtitlesFromCaptions(videoID, playerData, lang);
+  }
+
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const item = list[mid];
+    if (!item) return -1;
+    if (time < item.start) {
+      hi = mid - 1;
+    } else if (time > item.end) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+async function getDynamicYouTubeSubtitles(videoID, lang = 'en', captionTracks = null) {
+  if (Array.isArray(captionTracks) && captionTracks.length > 0) {
+    try {
+      return await getSubtitlesFromCaptionTracks(videoID, captionTracks, lang);
+    } catch (e) {
+      console.warn(`Caption tracks fetch failed: ${e}`);
+      const msg = String(e || '').toLowerCase();
+      if (msg.includes('429') || msg.includes('ipblocked') || msg.includes('too many requests')) {
+        setSubtitleStatusReason('rateLimited');
+      } else {
+        setSubtitleStatusReason('network');
+      }
+    }
+  }
+  try {
+    return await getYouTubeTranscriptApiSubtitles(videoID, lang);
   } catch (e) {
-    console.warn(`Error getting subtitles: ${e}`);
-    throw e;
+    console.warn(`YouTubeTranscriptApi failed, falling back to legacy: ${e}`);
+    const msg = String(e || '').toLowerCase();
+    if (msg.includes('429') || msg.includes('ipblocked') || msg.includes('too many requests')) {
+      setSubtitleStatusReason('rateLimited');
+    } else {
+      setSubtitleStatusReason('network');
+    }
+    try {
+      const [playerData, nextData] = await getVideoInfo(videoID);
+      if (nextData) {
+        return await getTranscriptFromEngagementPanel(videoID, nextData);
+      }
+      return await getSubtitlesFromCaptions(videoID, playerData, lang);
+    } catch (legacyError) {
+      console.warn(`Error getting subtitles: ${legacyError}`);
+      const legacyMsg = String(legacyError || '').toLowerCase();
+      if (legacyMsg.includes('429') || legacyMsg.includes('ipblocked') || legacyMsg.includes('too many requests')) {
+        setSubtitleStatusReason('rateLimited');
+      } else {
+        setSubtitleStatusReason('network');
+      }
+      throw legacyError;
+    }
   }
 }
 
@@ -795,9 +2535,9 @@ async function getDynamicYouTubeSubtitles(videoID, lang = 'en'){
 //   const videoId = 'V9PVRfjEBTI';
 //   try {
 //     const subtitles = await getSubtitles(videoId, 'en');
-//     console.log("--- Subtitles ---");
+//     // console.log("--- Subtitles ---");
 //     subtitles.forEach(sub => {
-//       console.log(`${sub.start}s - ${parseFloat(sub.end)}s: ${sub.text}`);
+//       // console.log(`${sub.start}s - ${parseFloat(sub.end)}s: ${sub.text}`);
 //     });
 //   } catch (e) {
 //     console.error("Error ", e);
@@ -807,43 +2547,55 @@ async function getDynamicYouTubeSubtitles(videoID, lang = 'en'){
 
 
 
-async function getFrontendMastersSubtitles() {
+async function getFrontendMastersContext() {
   return new Promise(resolve => {
     const listener = event => {
       if (event.source === window && event.data.type === 'FROM_PAGE_SCRIPT') {
-        window.removeEventListener('message', listener);
-        const { courseSlug, pathname } = event.data.payload;
+        const { courseSlug, pathname } = event.data.payload || {};
         if (courseSlug && pathname) {
-          resolve(getDynamicVttUrl(courseSlug, pathname));
+          window.removeEventListener('message', listener);
+          resolve({ courseSlug, pathname });
         }
       }
     };
     window.addEventListener('message', listener);
     injectScriptForFM(); //  Calling injectScript
   });
-
 }
 /// FrontendMasters ///
 
 /// YouTube ///
 async function getYouTubeSubtitles(videoID, targetLang, pathname) {
   if (videoID) {
-    return getDynamicYouTubeSubtitles(videoID, targetLang)
-  } else {
-    return new Promise(resolve => {
+    const inlineTracks = getYouTubeCaptionTracksFromWindow();
+    if (inlineTracks) {
+      const inlineResult = await getDynamicYouTubeSubtitles(videoID, targetLang, inlineTracks);
+      if (inlineResult && inlineResult.length > 0) return inlineResult;
+    }
+    const injected = await requestYouTubeCaptionTracksFromPage();
+    if (injected?.captionTracks) {
+      const injectedResult = await getDynamicYouTubeSubtitles(
+        videoID,
+        targetLang,
+        injected.captionTracks
+      );
+      if (injectedResult && injectedResult.length > 0) return injectedResult;
+    }
+    return getDynamicYouTubeSubtitles(videoID, targetLang);
+  }
+  return new Promise(resolve => {
     const listener = event => {
       if (event.source === window && event.data.type === 'FROM_PAGE_SCRIPT') {
         window.removeEventListener('message', listener);
-        const { videoID, pathname} = event.data.payload;
-        if (videoID && pathname) {
-          resolve(getDynamicYouTubeSubtitles(videoID, pathname));
+        const { videoID: injectedId, captionTracks } = event.data.payload || {};
+        if (injectedId) {
+          resolve(getDynamicYouTubeSubtitles(injectedId, targetLang, captionTracks));
         }
       }
     };
     window.addEventListener('message', listener);
     injectScriptForFM(); //  Calling injectScript & Ya injectScriptForFM It is not for just FrondEnd Masters It is like Hybrid 
   });
-}
 }
 
 /// YouTube ///
@@ -855,10 +2607,10 @@ async function getUdemySubtitles(courseid, lectureid) {
   // https://www.udemy.com/api-2.0/users/me/subscribed-courses/6435225/lectures/48690463/?fields[lecture]=asset,description,download_url,is_free,last_watched_second&fields[asset]=asset_type,length,media_license_token,course_is_drmed,media_sources,captions,thumbnail_sprite,slides,slide_urls,download_urls,external_url&q=0.12050425496469797
   let url;
   if (courseid && lectureid) {
-  const query = Math.random(); // Idk random num
-  url = `https://www.udemy.com/api-2.0/users/me/subscribed-courses/${courseid}/lectures/${lectureid}/?fields[lecture]=asset,description,download_url,is_free,last_watched_second&fields[asset]=asset_type,length,media_license_token,course_is_drmed,media_sources,captions,thumbnail_sprite,slides,slide_urls,download_urls,external_url&q=${query}`;
+    const query = Math.random(); // Idk random num
+    url = `https://www.udemy.com/api-2.0/users/me/subscribed-courses/${courseid}/lectures/${lectureid}/?fields[lecture]=asset,description,download_url,is_free,last_watched_second&fields[asset]=asset_type,length,media_license_token,course_is_drmed,media_sources,captions,thumbnail_sprite,slides,slide_urls,download_urls,external_url&q=${query}`;
   } else if (courseid) {
-  url = `https://www.udemy.com/api-2.0/assets/${courseid}/?fields[asset]=@min,status,delayed_asset_message,processing_errors,time_estimation,media_license_token,media_sources,thumbnail_url,captions,thumbnail_sprite,created&fields[caption]=@default,is_translation`;
+    url = `https://www.udemy.com/api-2.0/assets/${courseid}/?fields[asset]=@min,status,delayed_asset_message,processing_errors,time_estimation,media_license_token,media_sources,thumbnail_url,captions,thumbnail_sprite,created&fields[caption]=@default,is_translation`;
   };
 
   try {
@@ -883,7 +2635,7 @@ async function getUdemySubtitles(courseid, lectureid) {
 
     const english = captions.find(caption => caption.locale_id === "en_US")
     const vttUrl = english.url || captions[0].url;
-    
+
     return vttUrl;
   } catch (e) {
     console.error("Error ", e);
@@ -899,160 +2651,3602 @@ function getCurrentTitle() {
 }
 
 async function decodeParse(html) {
-    const parser = new DOMParser();
-    const doc = parser.parseFromString(html, 'text/html');
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(html, 'text/html');
 
-    const targetElement = doc.querySelector('[data-module-args]');
-    if (!targetElement) throw new Error("data-module-args doesn't exist");
-    const htmlData = targetElement.getAttribute('data-module-args');
-    return JSON.parse(decodeHtmlEntities(htmlData));
+  const targetElement = doc.querySelector('[data-module-args]');
+  if (!targetElement) throw new Error("data-module-args doesn't exist");
+  const htmlData = targetElement.getAttribute('data-module-args');
+  return JSON.parse(decodeHtmlEntities(htmlData));
 }
 
 
 async function getUdemyPreview(courseId, previewVideoId) {
-    const url = `https://www.udemy.com/course/${courseId}/preview/?startPreviewId=${previewVideoId}&uiRegion=introductionAsset&display_type=popup`;
-    const response = await fetch(url, {
-        method: "GET",
-        credentials: "include",
-        headers: {
-            "Accept": "application/json, text/plain, */*",
-            "X-Requested-With": "XMLHttpRequest"
-        }
-    });
-    const text = await response.text();
-    return decodeParse(text);
+  const url = `https://www.udemy.com/course/${courseId}/preview/?startPreviewId=${previewVideoId}&uiRegion=introductionAsset&display_type=popup`;
+  const response = await fetch(url, {
+    method: "GET",
+    credentials: "include",
+    headers: {
+      "Accept": "application/json, text/plain, */*",
+      "X-Requested-With": "XMLHttpRequest"
+    }
+  });
+  const text = await response.text();
+  return decodeParse(text);
 }
 // Udemy //
 
 /// Call & Show ///
 async function startTranslation(subtitles) {
+  // console.log('[KCFS] startTranslation called with', subtitles?.length, 'subtitles, translated:', subtitlesAreTranslated);
+
+  // Log first and last caption for debugging
+  if (subtitles && subtitles.length > 0) {
+    // console.log('[KCFS] First caption:', subtitles[0]);
+    // console.log('[KCFS] Last caption:', subtitles[subtitles.length - 1]);
+  }
+
   if (subtitleIntervalId !== null) {
     clearInterval(subtitleIntervalId); // Just in case
   }
 
+  const sessionId = ++subtitleRenderSessionId;
+  const boundYouTubeVideoId = window.location.hostname.includes('youtube.com') ? getYouTubeVideoId() : null;
   let lastText = null;
-  let video = document.querySelector("video"); // Sometimes the videos in the pages doesn't load too slow because of internet or thier server
+  let lastTime = 0;
+  let lastIndex = -1;
+  const hoverVideo = (!getWatchPageVideoId() && hoverVideoElement && hoverVideoElement.isConnected) ? hoverVideoElement : null;
+  let video = hoverVideo || ((activeVideo && activeVideo.isConnected) ? activeVideo : document.querySelector("video")); // Sometimes the videos in the pages doesn't load too slow because of internet or thier server
   while (!video) {
     await new Promise(resolve => setTimeout(resolve, 100)); // Waite 100ms
     video = document.querySelector("video");
   }
 
-  if (!video) return;
+  if (!video) {
+    console.warn('[KCFS] No video element found');
+    return;
+  }
+  activeVideo = video;
+  console.log('[KCFS] Video found, starting subtitle interval');
+
+  if (!subtitlesAreTranslated) {
+    prefetchTranslations(subtitles, 0);
+  }
 
   subtitleIntervalId = setInterval(() => {
+    if (sessionId !== subtitleRenderSessionId) {
+      if (subtitleIntervalId) {
+        clearInterval(subtitleIntervalId);
+        subtitleIntervalId = null;
+      }
+      return;
+    }
+    if (window.location.hostname.includes('youtube.com') && boundYouTubeVideoId) {
+      const currentYouTubeVideoId = getYouTubeVideoId();
+      if (currentYouTubeVideoId && currentYouTubeVideoId !== boundYouTubeVideoId) {
+        if (subtitleIntervalId) {
+          clearInterval(subtitleIntervalId);
+          subtitleIntervalId = null;
+        }
+        return;
+      }
+    }
     const currentTime = video.currentTime;
-    const current = subtitles.find(s => s && currentTime >= s.start && currentTime <= s.end);
+    const searchTime = (!getWatchPageVideoId() ? currentTime + HOVER_SUBTITLE_LEAD_SECONDS : currentTime);
+    let current = null;
+    let currentIndex = findSubtitleIndexByTime(subtitles, searchTime, lastIndex);
+
+    // Debug logging every 5 seconds
+    if (Math.floor(currentTime) % 5 === 0) {
+      // console.log(`[KCFS] Interval tick - time: ${currentTime.toFixed(2)}, index: ${currentIndex}, total: ${subtitles.length}`);
+    }
+
+    if (currentIndex >= 0) {
+      current = subtitles[currentIndex];
+    }
+    if (lastTime && Math.abs(currentTime - lastTime) > 1.5) {
+      clearTranslationState();
+      lastText = null;
+    }
+    if (lastIndex >= 0 && currentIndex >= 0 && Math.abs(currentIndex - lastIndex) > TRANSLATION_LOOKAHEAD) {
+      clearTranslationState();
+      lastText = null;
+    }
+    lastTime = currentTime;
+    lastIndex = currentIndex;
     if (current && current.text !== lastText) {
       lastText = current.text;
-      // Clean up subtitle text before translation by replaceing whitespace with single space
-      // console.log(current.text.trim().replace(/\s+/g, ' '))
-      translateAndShow(current.text.replace(/\s+/g, ' '));
+      // console.log('[KCFS] Showing subtitle:', current.text?.substring(0, 50));
+      if (subtitlesAreTranslated) {
+        showSubtitle(current.text);
+      } else {
+        prefetchTranslations(subtitles, currentIndex);
+        translateAndShow(current);
+      }
     }
-  }, 500);
+  }, SUBTITLE_TICK_MS);
+  // console.log('[KCFS] Subtitle interval started with ID:', subtitleIntervalId);
 }
 
+
 function Run() {
-    chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue', 'PAG_API_KEY'], (result) => {
-        settings.translationEnabled = result?.translationEnabled !== false;
-        settings.Tolanguagevalue = result?.Tolanguagevalue || 'ckb';
-        settings.PAG_API_KEY = result?.PAG_API_KEY || null;
-        main();
-    });
+  chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue', 'PAG_API_KEY', 'FONT_SIZE'], (result) => {
+    settings.translationEnabled = result?.translationEnabled !== false;
+    settings.Tolanguagevalue = result?.Tolanguagevalue || 'ckb';
+    settings.PAG_API_KEY = result?.PAG_API_KEY || null;
+    settings.FONT_SIZE = normalizeFontSize(result?.FONT_SIZE);
+
+    // Hide original YouTube subtitles if subtitles are enabled
+    if (settings.translationEnabled) {
+      setNativeYouTubeCaptionsHidden(true);
+      // We don't need to press the CC button - Player API works directly
+      // reloadSubtitles(); // Disabled - We use the Player API
+    }
+    if (window.location.hostname.includes('youtube.com')) {
+      setTimedtextForcedLanguage(settings.translationEnabled ? settings.Tolanguagevalue : '');
+    }
+
+    observeYouTubeCaptions();
+    initHoverPreviewSupport();
+    main();
+  });
 }
 /// Call & Show ///
 
 
-async function main() {
-  StopACleanup();
-  if (!settings.translationEnabled) return;
-
-  const hostname = window.location.hostname;
+async function fetchSubtitlesForHost(hostname) {
+  let fetched = null;
 
   //Switching by Domain name
   if (hostname.includes('frontendmasters.com')) {
-     console.log("Frontend Masters");
-     let vttUrl;
-     const previewVideo = document.querySelector('.PromoPlayer video[data-fmp]');
+    // console.log("Frontend Masters");
+    let vttUrl;
+    const previewVideo = document.querySelector('.PromoPlayer video[data-fmp]');
 
+    try {
       if (previewVideo && previewVideo?.dataset?.fmp) {
-          const vtt = previewVideo.dataset.fmp;
-          vttUrl = vtt + '/captions.vtt';
-          subtitles = await GetpsVTT(vttUrl);
+        const vtt = previewVideo.dataset.fmp;
+        const cacheId = buildFrontendMastersCacheId(null, null, vtt);
+        if (cacheId) {
+          await ensurePersistentTranslationCache(cacheId);
+          const cached = await getSubtitleCache(cacheId, settings.Tolanguagevalue);
+          if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+            subtitlesAreTranslated = !!cached.isTranslated;
+            setSubtitleStatusReason(null);
+            return cached.subtitles;
+          }
+        }
+
+        vttUrl = vtt + '/captions.vtt';
+        fetched = await GetpsVTT(vttUrl);
+        if (fetched && fetched.length > 0 && cacheId) {
+          subtitlesAreTranslated = false;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(cacheId, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+          return fetched;
+        }
       } else {
-          injectScriptForFM(); //  Calling injectScript
-          vttUrl = await getFrontendMastersSubtitles();
-          if (vttUrl) {
-            subtitles = await GetpsVTT(vttUrl);
+        const context = await getFrontendMastersContext();
+        const cacheId = buildFrontendMastersCacheId(context?.courseSlug, context?.pathname, null);
+        if (cacheId) {
+          await ensurePersistentTranslationCache(cacheId);
+          const cached = await getSubtitleCache(cacheId, settings.Tolanguagevalue);
+          if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+            subtitlesAreTranslated = !!cached.isTranslated;
+            setSubtitleStatusReason(null);
+            return cached.subtitles;
+          }
+        }
+
+        if (context?.courseSlug && context?.pathname) {
+          vttUrl = await getDynamicVttUrl(context.courseSlug, context.pathname);
+        }
+        if (vttUrl) {
+          fetched = await GetpsVTT(vttUrl);
+        }
+        if (fetched && fetched.length > 0 && cacheId) {
+          subtitlesAreTranslated = false;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(cacheId, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+          return fetched;
         }
       }
+    } catch (error) {
+      console.error("Frontend Masters error:", error);
+    }
   } else if (hostname.includes('youtube.com')) {
+    injectTimedtextListener();
+    setNativeYouTubeCaptionsHidden(true);
 
-    let params = new URLSearchParams(window.location.search);
-    let videoID = params.get('v');
-    if (!videoID) return console.warn("Youtube video IDdoes't exist");
+    const videoID = getYouTubeVideoId();
+    if (!videoID) return undefined;
 
-    subtitles = await getYouTubeSubtitles(videoID, 'en',  window.location.pathname);
+    await ensurePersistentTranslationCache(videoID);
+    const cached = await getSubtitleCache(videoID, settings.Tolanguagevalue);
+    if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+      subtitlesAreTranslated = !!cached.isTranslated;
+      setSubtitleStatusReason(null);
+      return cached.subtitles;
+    }
+
+    // Relying solely on CaptionFetcherOD is the most reliable option.
+    try {
+      const ODFetcher = getCaptionODFetcher();
+      const ODResult = await ODFetcher.getCaptions({
+        languageCode: 'en',
+        translationLanguage: settings.Tolanguagevalue !== 'en' ? settings.Tolanguagevalue : undefined,
+        timeout: 5000
+      });
+
+      if (ODResult.success && ODResult.captions?.length > 0) {
+        console.log(`[CaptionOD] Loaded ${ODResult.captions.length} captions from: ${ODResult.source}`);
+        subtitlesAreTranslated = ODResult.isTranslated || ODResult.source?.includes('translated') || false;
+        // console.log(`[CaptionOD] subtitlesAreTranslated set to:`, subtitlesAreTranslated);
+        setSubtitleStatusReason(null);
+        queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, ODResult.captions, subtitlesAreTranslated);
+        return ODResult.captions;
+      }
+    } catch (optError) {
+      console.warn('[CaptionOD] Failed:', optError);
+    }
+
+    // Fallback attempts after OD fetch. Some may fail if signature-protected URLs are invalid.
+    const preferredCodes = getPreferredCaptionLanguageCodes(settings.Tolanguagevalue);
+    const targetLang = normalizeLang(settings.Tolanguagevalue);
+    let captionTracks = getYouTubeCaptionTracksFromWindow();
+    if (!captionTracks) {
+      const injected = await requestYouTubeCaptionTracksFromPage();
+      captionTracks = injected?.captionTracks || null;
+    }
+    if (window.__kcfsTimedtextDebug) {
+      const trackCount = Array.isArray(captionTracks) ? captionTracks.length : 0;
+      const bestTrackUrl = selectBestTimedtextUrlFromTracks(captionTracks || []);
+      // // console.log('Caption tracks count:', trackCount);
+      // // console.log('Caption tracks best URL:', bestTrackUrl || 'none');
+    }
+    if (Array.isArray(captionTracks) && captionTracks.length > 0) {
+      const preferredTrack = preferredCodes.length > 0 ? findCaptionTrack(captionTracks, preferredCodes) : null;
+      const fallbackTrack = preferredTrack || captionTracks[0];
+      if (fallbackTrack) {
+        // Try &tlang= first when we don't have a matching track for the target language.
+        if (!preferredTrack && targetLang && targetLang !== 'en') {
+          const translatedUrl = buildTlangUrl(fallbackTrack.baseUrl, targetLang);
+          if (translatedUrl && translatedUrl !== fallbackTrack.baseUrl) {
+            const translatedResult = await fetchTimedtextViaPage(translatedUrl);
+            if (translatedResult.subtitles && translatedResult.subtitles.length > 0) {
+              subtitlesAreTranslated = true;
+              setSubtitleStatusReason(null);
+              queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, translatedResult.subtitles, subtitlesAreTranslated);
+              return translatedResult.subtitles;
+            }
+          }
+        }
+
+        fetched = await getSubtitlesFromCaptionTrack(videoID, fallbackTrack);
+        if (fetched && fetched.length > 0) {
+          subtitlesAreTranslated = !!preferredTrack;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+          return fetched;
+        }
+      }
+    }
+
+    const timedtextResult = await getTimedtextSubtitles(videoID, settings.Tolanguagevalue, 1500, captionTracks);
+    fetched = timedtextResult.subtitles || [];
+    const sourceLang = normalizeLang(timedtextResult.sourceLang);
+    subtitlesAreTranslated = !!timedtextResult.isTranslated || (targetLang && sourceLang && targetLang === sourceLang);
+    if (!fetched || fetched.length === 0) {
+      subtitlesAreTranslated = false;
+      const preferredLang = normalizeLang(settings.Fromlanguagevalue);
+      const requestedLang = preferredLang && preferredLang !== 'auto' ? preferredLang : 'en';
+      fetched = await getYouTubeSubtitles(videoID, requestedLang, window.location.pathname);
+      if ((!fetched || fetched.length === 0) && requestedLang !== 'auto') {
+        fetched = await getYouTubeSubtitles(videoID, 'auto', window.location.pathname);
+      }
+    }
+
+    if (fetched && fetched.length > 0) {
+      setSubtitleStatusReason(null);
+      queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+      return fetched;
+    }
+    if (!subtitleStatusReason) {
+      setSubtitleStatusReason('noCaptions');
+    }
+    return [];
 
 
 
   } else if (hostname.includes('udemy.com')) {
-    // console.log("Soon ...");
+    // // console.log("Soon ...");
     let appInfo = document.querySelector('.ud-app-loader.ud-component--course-taking--app') || document.querySelector('.ud-app-loader.ud-component--course-landing-page.udemy')
 
     if (!appInfo) {
       console.warn("The ud-app-loader ud-component--course-taking--app div does't exist");
+      return undefined;
     }
-  
-  const HtmlData = appInfo.getAttribute('data-module-args');
-  if (!HtmlData) return console.warn("data-module-args does't exist");
+
+    const HtmlData = appInfo.getAttribute('data-module-args');
+    if (!HtmlData) {
+      console.warn("data-module-args does't exist");
+      return undefined;
+    }
+
+    try {
+      // Convert HTML entities To JSON
+      const JsonData = JSON.parse(decodeHtmlEntities(HtmlData));
+      const courseId = JsonData.courseId || JsonData.course_id;
+      const lectureId = JsonData.initialCurriculumItemId;
+      const preview = JsonData?.serverSideProps?.introductionAsset?.course_preview_path;
+
+      // preview
+      if (preview) {
+        const previewVideoIdMatch = preview.match(/startPreviewId=(\d+)/);
+        const previewVideoId = previewVideoIdMatch ? previewVideoIdMatch[1] : null;
+
+        if (!previewVideoId) return undefined;
+
+        const cacheId = buildUdemyCacheId(courseId, null, previewVideoId);
+        if (cacheId) {
+          await ensurePersistentTranslationCache(cacheId);
+          const cached = await getSubtitleCache(cacheId, settings.Tolanguagevalue);
+          if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+            subtitlesAreTranslated = !!cached.isTranslated;
+            setSubtitleStatusReason(null);
+            return cached.subtitles;
+          }
+        }
+
+        const PreviewData = await getUdemyPreview(courseId, previewVideoId)
+        const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page
+        const titleElementb = currentPreviewBtn?.querySelector('div.ud-heading-sm');
+        const currentTitle = titleElementb?.textContent?.trim();
+
+        const currentVideoData = PreviewData.previews?.find(video => video.title.trim() === currentTitle);
+        if (!currentVideoData) return undefined;
+        const currentVideocaptions = currentVideoData.captions?.find(caption => caption.video_label.includes("English"));
+        const vttUrl = currentVideocaptions?.url || currentVideoData.captions?.[0]?.url
+
+        if (vttUrl) {
+          fetched = await GetpsVTT(vttUrl);
+        }
+        if (fetched && fetched.length > 0 && cacheId) {
+          subtitlesAreTranslated = false;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(cacheId, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+          return fetched;
+        }
+
+      } else {
+        const cacheId = buildUdemyCacheId(courseId, lectureId, null);
+        if (cacheId) {
+          await ensurePersistentTranslationCache(cacheId);
+          const cached = await getSubtitleCache(cacheId, settings.Tolanguagevalue);
+          if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+            subtitlesAreTranslated = !!cached.isTranslated;
+            setSubtitleStatusReason(null);
+            return cached.subtitles;
+          }
+        }
+
+        const vttUrl = await getUdemySubtitles(courseId, lectureId);
+        if (vttUrl) {
+          fetched = await GetpsVTT(vttUrl);
+        }
+        if (fetched && fetched.length > 0 && cacheId) {
+          subtitlesAreTranslated = false;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(cacheId, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
+          return fetched;
+        }
+      }
+
+    } catch (e) {
+      console.error("Error ", e);
+    }
+
+  }
+
+  return fetched;
+}
+
+async function loadSubtitlesOnly() {
+  const hostname = window.location.hostname;
+  const fetched = await fetchSubtitlesForHost(hostname);
+  if (fetched === undefined) return null;
+
+  if (fetched && fetched.length > 0) {
+    setSubtitleStatusReason(null);
+    subtitles = fetched;
+    lastVideoSrc = getCurrentVideoSrc();
+    return subtitles;
+  }
+
+  return null;
+}
+
+async function main() {
+  if (mainInFlight) {
+    mainQueued = true;
+    return;
+  }
+  const requestId = ++subtitleFetchRequestId;
+  mainInFlight = true;
+  try {
+    StopACleanup();
+    if (!settings.translationEnabled) return;
+
+    const hostname = window.location.hostname;
+    const requestedYouTubeVideoId = hostname.includes('youtube.com') ? getYouTubeVideoId() : null;
+    const fetched = await fetchSubtitlesForHost(hostname);
+    if (requestId !== subtitleFetchRequestId) return;
+    if (fetched === undefined) return;
+    if (hostname.includes('youtube.com') && requestedYouTubeVideoId) {
+      const currentYouTubeVideoId = getYouTubeVideoId();
+      if (currentYouTubeVideoId && currentYouTubeVideoId !== requestedYouTubeVideoId) {
+        return;
+      }
+    }
+
+    subtitles = fetched;
+
+    if (subtitles && subtitles.length > 0) {
+      startTranslation(subtitles);
+      lastVideoSrc = getCurrentVideoSrc();
+      // // console.log(subtitles)
+    } else {
+      const hasVideo = !!document.querySelector("video");
+      if (hasVideo || hostname.includes('frontendmasters.com') || hostname.includes('youtube.com') || hostname.includes('udemy.com')) {
+        console.warn("subtitles does't exist");
+        showNoSubtitlesMessage();
+      }
+    }
+  } catch (error) {
+    console.error("Main error:", error);
+  } finally {
+    mainInFlight = false;
+    if (mainQueued) {
+      mainQueued = false;
+      main();
+    }
+  }
+}
+
+
+const AI_MODEL_AUTO = 'auto';
+const AI_PROVIDER_AUTO = 'auto';
+const AI_IMAGE_PROVIDER_AUTO = 'auto';
+const AI_IMAGE_MODEL_AUTO = 'auto';
+const AI_NO_TRANSCRIPT_TEXT = 'لا يدعم هذا فيديو';
+const AI_SUPPORTED_HOSTS = ['youtube.com', 'frontendmasters.com', 'udemy.com'];
+
+const AI_PROVIDERS = [
+  { id: 'auto', label: 'Auto (Fallback)', endpoint: '', defaultModel: 'gpt-4o-mini', requiresKey: false },
+  { id: 'pollinations', label: 'Pollinations (free)', endpoint: 'https://text.pollinations.ai/openai', defaultModel: 'openai', requiresKey: false, modelsEndpoint: 'https://text.pollinations.ai/models' },
+  { id: 'g4f', label: 'G4F.space (free)', endpoint: 'https://g4f.space/api/auto/chat/completions', defaultModel: 'auto', requiresKey: false, modelsEndpoint: 'https://g4f.space/api/auto/models' },
+  { id: 'g4f-dev', label: 'G4F.dev (free)', endpoint: 'https://g4f.dev/ai/', defaultModel: 'auto', requiresKey: false, modelsEndpoint: 'https://g4f.dev/api/models' },
+  { id: 'openai', label: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', defaultModel: 'gpt-4o-mini', requiresKey: true, modelsEndpoint: 'https://api.openai.com/v1/models' },
+  { id: 'custom', label: 'Custom (OpenAI-compatible)', endpoint: '', defaultModel: 'gpt-4o-mini', requiresKey: false }
+];
+
+const AI_IMAGE_PROVIDERS = [
+  { id: 'auto', label: 'Auto (Fallback)' },
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'gemini', label: 'Google Gemini' },
+  { id: 'pollinations', label: 'Pollinations (free)' }
+];
+
+const DEFAULT_IMAGE_MODEL = {
+  openai: 'gpt-image-1',
+  gemini: 'imagen-3.0-generate-001',
+  pollinations: 'flux'
+};
+
+// AI UI Translations
+const AI_UI_LANG = {
+  ckb: {
+    name: 'کوردی (سۆرانی)',
+    aiAssistant: 'AI',
+    askAboutVideo: 'پرسیار لەسەر ڤیدیۆکە بکە',
+    settings: 'ڕێکخستنەکان',
+    save: 'پاشەکەوتکردن',
+    close: 'داخستن',
+    provider: 'provider',
+    model: 'مۆدێل',
+    apiKey: 'کلیلی API',
+    baseUrl: 'لینک',
+    contextSource: 'سەرچاوەی ناوەڕۆک',
+    fullTranscript: 'ڕستەی تەواو',
+    currentSubtitle: 'ژێرنووسی ئێستا',
+    outputLanguage: 'زمانی دەرچوو',
+    imageProvider: 'provider وێنە',
+    imageModel: 'مۆدێلی وێنە',
+    geminiKey: 'کلیلی Gemini',
+    summary: 'پوختە',
+    summaryDesc: 'پوختەیەک لە ڤیدیۆکە ببینە',
+    generateImage: 'دروستکردنی وێنە',
+    generateImageDesc: 'لە پرۆمپتەوە وێنەیەک دروستبکە',
+    analyzeImage: 'شیکاری وێنە',
+    analyzeImageDesc: ' ',
+    reloadTranscript: 'ڕیلۆدکردنی ڕستە',
+    showOnVideo: 'پیشاندان لەسەر ڤیدیۆ',
+    clearChat: 'سڕینەوەی گفتوگۆ',
+    noTranscript: 'ڕستە بەردەست نییە',
+    loading: 'بارکردن...',
+    loaded: 'بارکرا',
+    refreshModels: 'نوێکردنەوەی مۆدێلەکان',
+    auto: 'Auto',
+    autoModels: 'Auto (هەموو مۆدێلەکان)',
+    thinking: 'AI ...',
+    chatFailed: 'گفتوگۆ سەرکەوتوو نەبوو',
+    summarizeFailed: 'پوختەکردن سەرکەوتوو نەبوو',
+    improveFailed: 'باشترکردن سەرکەوتوو نەبوو',
+    wordsFailed: 'وشەکان سەرکەوتوو نەبوون',
+    useAutoModel: 'ئایە دەتەوێت Auto بەکاربهێنیت؟',
+    useAuto: 'بەکارهێنانی Auto',
+    copy: 'کۆپیکردن',
+    copied: 'کۆپی کرا!',
+    openai: 'OpenAI',
+    pollinations: 'Pollinations (خۆڕایی)',
+    custom: 'دابینکەری تایبەت',
+    availableModels: 'مۆدێلە بەردەستەکان',
+    serviceWarning: 'هەندێک جار خزمەتگوزارییەکان خاون یان کارناکەن. ئەگەر کێشەیەک ڕویدا، Provider بگۆڕە.',
+    openVideo: 'کردنەوەی ڤیدیۆ'
+  },
+  ar: {
+    name: 'العربية',
+    aiAssistant: 'AI',
+    askAboutVideo: 'اسأل عن الفيديو...',
+    settings: 'الإعدادات',
+    save: 'حفظ',
+    close: 'إغلاق',
+    provider: 'المزود',
+    model: 'النموذج',
+    apiKey: 'مفتاح API',
+    baseUrl: 'عنوان URL الأساسي',
+    contextSource: 'مصدر المحتوى',
+    fullTranscript: 'النص الكامل',
+    currentSubtitle: 'الترجمة الحالية',
+    outputLanguage: 'لغة المخرجات',
+    imageProvider: 'مزود الصور',
+    imageModel: 'نموذج الصور',
+    geminiKey: 'مفتاح Gemini',
+    summary: 'ملخص',
+    summaryDesc: 'احصل على نظرة عامة سريعة للفيديو',
+    generateImage: 'توليد صورة',
+    generateImageDesc: 'أنشئ صورة من وصف',
+    analyzeImage: 'تحليل صورة',
+    analyzeImageDesc: 'اسأل عن صورة محددة',
+    reloadTranscript: 'إعادة تحميل النص',
+    showOnVideo: 'عرض على الفيديو',
+    clearChat: 'مسح المحادثة',
+    noTranscript: 'النص غير متوفر',
+    loading: 'جاري التحميل...',
+    loaded: 'تم التحميل',
+    refreshModels: 'تحديث النماذج',
+    auto: 'تلقائي (Auto)',
+    autoModels: 'تلقائي (جميع النماذج)',
+    thinking: 'AI يفكر...',
+    chatFailed: 'فشلت المحادثة',
+    summarizeFailed: 'فشل الملخص',
+    improveFailed: 'فشل التحسين',
+    wordsFailed: 'فشل جمع الكلمات',
+    useAutoModel: 'هل تريد استخدام Auto؟',
+    useAuto: 'استخدام Auto',
+    availableModels: 'النماذج المتاحة',
+    serviceWarning: 'قد تكون الخدمة بطيئة أو لا تعمل أحياناً. إذا واجهت مشكلة، جرب تغيير المزود.',
+    openVideo: 'فتح الفيديو'
+  },
+  en: {
+    name: 'English',
+    aiAssistant: 'AI',
+    askAboutVideo: 'Ask about the video...',
+    settings: 'Settings',
+    save: 'Save',
+    close: 'Close',
+    provider: 'Provider',
+    model: 'Model',
+    apiKey: 'API Key',
+    baseUrl: 'Base URL',
+    contextSource: 'Context Source',
+    fullTranscript: 'Full Transcript',
+    currentSubtitle: 'Current Subtitle',
+    outputLanguage: 'Output Language',
+    imageProvider: 'Image Provider',
+    imageModel: 'Image Model',
+    geminiKey: 'Gemini Key',
+    summary: 'Summary',
+    summaryDesc: 'Get a quick overview of the video',
+    generateImage: 'Generate Image',
+    generateImageDesc: 'Create an image from a prompt',
+    analyzeImage: 'Analyze Image',
+    analyzeImageDesc: 'Ask about a selected image',
+    reloadTranscript: 'Reload Transcript',
+    showOnVideo: 'Show on Video',
+    clearChat: 'Clear Chat',
+    noTranscript: 'No transcript available',
+    loading: 'Loading...',
+    loaded: 'Loaded',
+    refreshModels: 'Refresh Models',
+    auto: 'Auto',
+    autoModels: 'Auto (All Models)',
+    thinking: 'AI is thinking...',
+    chatFailed: 'Chat failed',
+    summarizeFailed: 'Summary failed',
+    improveFailed: 'Improve failed',
+    wordsFailed: 'Words failed',
+    useAutoModel: 'Do you want to use Auto?',
+    useAuto: 'Use Auto',
+    availableModels: 'Available Models',
+    serviceWarning: 'Services may be slow or unavailable at times. If you encounter issues, try changing the provider.',
+    openVideo: 'Open video'
+  }
+};
+
+const AI_LANGUAGE_OPTIONS = [
+  { value: 'auto', label: 'Auto (Subtitle Target)' },
+  { value: 'ckb', label: 'Kurdish (Sorani)' },
+  { value: 'ku', label: 'Kurdish (Kurmanji)' },
+  { value: 'ar', label: 'Arabic' },
+  { value: 'fa', label: 'Persian' },
+  { value: 'tr', label: 'Turkish' },
+  { value: 'ru', label: 'Russian' },
+  { value: 'en', label: 'English' }
+];
+
+const AI_LANGUAGE_LABELS = {
+  ckb: 'Kurdish (Sorani)',
+  ku: 'Kurdish (Kurmanji)',
+  ar: 'Arabic',
+  fa: 'Persian',
+  tr: 'Turkish',
+  ru: 'Russian',
+  en: 'English'
+};
+
+// Simple Markdown Parser
+function parseMarkdown(text) {
+  if (!text) return '';
+
+  return text
+    // Code blocks
+    .replace(/```(\w+)?\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>')
+    // Bold
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    // Italic
+    .replace(/\*([^*]+)\*/g, '<em>$1</em>')
+    .replace(/_([^_]+)_/g, '<em>$1</em>')
+    // Links
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    // Headers
+    .replace(/^### (.*$)/gim, '<h3>$1</h3>')
+    .replace(/^## (.*$)/gim, '<h2>$1</h2>')
+    .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+    // Lists
+    .replace(/^\* (.*$)/gim, '<li>$1</li>')
+    .replace(/^- (.*$)/gim, '<li>$1</li>')
+    .replace(/^(\d+)\. (.*$)/gim, '<li>$2</li>')
+    // Line breaks
+    .replace(/\n/g, '<br>');
+}
+
+// Get UI language - defaults to Kurdish (ckb)
+function getAiUiLang() {
+  const lang = normalizeLang(settings.Tolanguagevalue);
+  if (AI_UI_LANG[lang]) return AI_UI_LANG[lang];
+  // Fallback logic
+  if (lang === 'ar') return AI_UI_LANG.ar;
+  if (lang === 'en') return AI_UI_LANG.en;
+  return AI_UI_LANG.ckb; // Default to Kurdish
+}
+
+function isSupportedHost() {
+  const hostname = window.location.hostname;
+  return AI_SUPPORTED_HOSTS.some((host) => hostname.includes(host));
+}
+
+function loadAiSettings() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get([
+      'AI_ENABLED',
+      'AI_PROVIDER',
+      'AI_MODEL',
+      'AI_API_KEY',
+      'AI_BASE_URL',
+      'AI_IMAGE_PROVIDER',
+      'AI_IMAGE_MODEL',
+      'AI_GEMINI_KEY',
+      'AI_OUTPUT_LANGUAGE',
+      'AI_CONTEXT_MODE'
+    ], (result) => {
+      resolve({
+        enabled: result?.AI_ENABLED !== false,
+        provider: result?.AI_PROVIDER || AI_PROVIDER_AUTO,
+        model: result?.AI_MODEL || AI_MODEL_AUTO,
+        apiKey: result?.AI_API_KEY || '',
+        baseUrl: result?.AI_BASE_URL || '',
+        imageProvider: result?.AI_IMAGE_PROVIDER || AI_IMAGE_PROVIDER_AUTO,
+        imageModel: result?.AI_IMAGE_MODEL || AI_IMAGE_MODEL_AUTO,
+        geminiKey: result?.AI_GEMINI_KEY || '',
+        outputLanguage: result?.AI_OUTPUT_LANGUAGE || 'auto',
+        contextMode: result?.AI_CONTEXT_MODE || 'full'
+      });
+    });
+  });
+}
+
+function saveAiSettings(settingsToSave) {
+  chrome.storage.local.set({
+    AI_ENABLED: settingsToSave.enabled,
+    AI_PROVIDER: settingsToSave.provider,
+    AI_MODEL: settingsToSave.model,
+    AI_API_KEY: settingsToSave.apiKey,
+    AI_BASE_URL: settingsToSave.baseUrl,
+    AI_IMAGE_PROVIDER: settingsToSave.imageProvider,
+    AI_IMAGE_MODEL: settingsToSave.imageModel,
+    AI_GEMINI_KEY: settingsToSave.geminiKey,
+    AI_OUTPUT_LANGUAGE: settingsToSave.outputLanguage,
+    AI_CONTEXT_MODE: settingsToSave.contextMode
+  });
+}
+
+function getProviderById(providerId) {
+  return AI_PROVIDERS.find((provider) => provider.id === providerId);
+}
+
+function resolveProviderEndpoint(providerId, settingsToUse) {
+  const provider = getProviderById(providerId);
+  if (!provider) return '';
+  if (providerId === 'custom') {
+    if (!settingsToUse.baseUrl) return '';
+    const trimmed = settingsToUse.baseUrl.replace(/\/+$/, '');
+    return trimmed.endsWith('/chat/completions') ? trimmed : `${trimmed}/chat/completions`;
+  }
+  return provider.endpoint || '';
+}
+
+function resolveModelsEndpoint(providerId, settingsToUse) {
+  const provider = getProviderById(providerId);
+  if (!provider) return '';
+  if (providerId === 'custom') {
+    if (!settingsToUse.baseUrl) return '';
+    const trimmed = settingsToUse.baseUrl.replace(/\/+$/, '');
+    const base = trimmed.replace(/\/chat\/completions$/, '');
+    return `${base}/models`;
+  }
+  return provider.modelsEndpoint || '';
+}
+
+function resolveProviderModel(providerId, settingsToUse) {
+  if (settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO) return settingsToUse.model;
+  const provider = getProviderById(providerId);
+  return provider?.defaultModel || 'gpt-4o-mini';
+}
+
+function resolveOutputLanguageLabel(settingsToUse) {
+  if (settingsToUse.outputLanguage && settingsToUse.outputLanguage !== 'auto') {
+    const code = normalizeLang(settingsToUse.outputLanguage);
+    return AI_LANGUAGE_LABELS[code] || settingsToUse.outputLanguage;
+  }
+  const fallback = normalizeLang(settings.Tolanguagevalue || 'en');
+  return AI_LANGUAGE_LABELS[fallback] || fallback || 'English';
+}
+
+function setAiEnabledState(isEnabled) {
+  aiEnabled = !!isEnabled;
+  refreshAiAvailability();
+}
+
+function refreshAiAvailability() {
+  if (!aiEnabled || !isSupportedHost()) {
+    removeAiUi();
+    return;
+  }
+  ensureAiUi();
+}
+
+function ensureAiUi() {
+  if (aiUi?.root && document.body.contains(aiUi.root)) {
+    return;
+  }
+  if (!isSupportedHost()) return;
+
+  const root = document.createElement('div');
+  root.id = 'ks-ai-root';
+  const t = getAiUiLang();
+  root.innerHTML = `
+    <button class="ks-ai-fab" id="ks-ai-fab" aria-label="${t.aiAssistant}" type="button" title="${t.aiAssistant}">
+      <span class="ks-ai-fab-label">AI</span>
+    </button>
+    <div class="ks-ai-backdrop" id="ks-ai-backdrop"></div>
+    <div class="ks-ai-panel" id="ks-ai-panel" aria-hidden="true">
+      <div class="ks-ai-header">
+        <div class="ks-ai-header-left">
+          <span class="ks-ai-title">🤖 ${t.aiAssistant}</span>
+          <div class="ks-ai-model-selector">
+            <select id="ks-ai-model" aria-label="${t.model}"></select>
+            <button class="ks-ai-refresh-mini" id="ks-ai-refresh-models" type="button" title="${t.refreshModels}">🔄</button>
+          </div>
+        </div>
+        <div class="ks-ai-header-actions">
+          <span class="ks-ai-provider-badge" id="ks-ai-provider-badge">${t.auto}</span>
+          <button class="ks-ai-icon" id="ks-ai-settings-toggle" type="button" title="${t.settings}">⚙️</button>
+          <button class="ks-ai-close" id="ks-ai-close" aria-label="${t.close}" type="button">✕</button>
+        </div>
+      </div>
+      
+      <div class="ks-ai-warning" id="ks-ai-warning">
+        ⚠️ ${t.serviceWarning || 'هەندێک جار خزمەتگوزارییەکان خاون یان کارناکەن. ئەگەر کێشەیەک ڕویدا، Provider بگۆڕە'}
+      </div>
+
+      <div class="ks-ai-settings" id="ks-ai-settings" hidden>
+        <div class="ks-ai-settings-section">
+          <div class="ks-ai-settings-title">🎯 ${t.provider}</div>
+          <div class="ks-ai-settings-grid">
+            <label class="ks-ai-field">
+              <span>${t.provider}</span>
+              <select id="ks-ai-provider"></select>
+            </label>
+            <label class="ks-ai-field ks-ai-field-model">
+              <span>${t.model}</span>
+              <div class="ks-ai-model-select-wrap">
+                <select id="ks-ai-model"></select>
+                <button class="ks-ai-refresh-btn" id="ks-ai-refresh-models" type="button" title="${t.refreshModels}">🔄</button>
+              </div>
+            </label>
+          </div>
+        </div>
+        
+        <div class="ks-ai-settings-section" id="ks-ai-api-section">
+          <div class="ks-ai-settings-title">🔑 API</div>
+          <div class="ks-ai-settings-grid">
+            <label class="ks-ai-field">
+              <span>${t.apiKey}</span>
+              <input id="ks-ai-key" type="password" placeholder="sk-..." autocomplete="off">
+            </label>
+            <label class="ks-ai-field">
+              <span>${t.baseUrl}</span>
+              <input id="ks-ai-base" type="text" placeholder="https://api.example.com/v1" autocomplete="off">
+            </label>
+          </div>
+        </div>
+
+        <div class="ks-ai-settings-section">
+          <div class="ks-ai-settings-title">⚙️ ${t.settings}</div>
+          <div class="ks-ai-settings-grid">
+            <label class="ks-ai-field">
+              <span>${t.contextSource}</span>
+              <select id="ks-ai-context">
+                <option value="full">${t.fullTranscript}</option>
+                <option value="current">${t.currentSubtitle}</option>
+              </select>
+            </label>
+            <label class="ks-ai-field">
+              <span>${t.outputLanguage}</span>
+              <select id="ks-ai-lang"></select>
+            </label>
+          </div>
+        </div>
+
+        <div class="ks-ai-settings-section">
+          <div class="ks-ai-settings-title">🖼️ ${t.imageProvider}</div>
+          <div class="ks-ai-settings-grid">
+            <label class="ks-ai-field">
+              <span>${t.imageProvider}</span>
+              <select id="ks-ai-image-provider"></select>
+            </label>
+            <label class="ks-ai-field ks-ai-field-model">
+              <span>${t.imageModel}</span>
+              <select id="ks-ai-image-model"></select>
+            </label>
+            <label class="ks-ai-field" id="ks-ai-gemini-field">
+              <span>${t.geminiKey}</span>
+              <input id="ks-ai-gemini-key" type="password" placeholder="Required for Gemini" autocomplete="off">
+            </label>
+          </div>
+        </div>
+
+        <div class="ks-ai-settings-row">
+          <button class="ks-ai-primary" id="ks-ai-save" type="button">💾 ${t.save}</button>
+          <span class="ks-ai-settings-status" id="ks-ai-settings-status"></span>
+        </div>
+      </div>
+
+      <div class="ks-ai-video" id="ks-ai-video">
+        <div class="ks-ai-video-thumb" id="ks-ai-video-thumb-wrap">
+          <img id="ks-ai-video-thumb" alt="">
+        </div>
+        <div class="ks-ai-video-meta">
+          <div class="ks-ai-video-title" id="ks-ai-video-title"></div>
+          <div class="ks-ai-video-links">
+            <a class="ks-ai-video-link" id="ks-ai-video-link" target="_blank" rel="noreferrer">🔗 ${t.openVideo || 'Open video'}</a>
+          </div>
+          <div class="ks-ai-video-status" id="ks-ai-transcript-status">⏳ ${t.noTranscript}</div>
+        </div>
+      </div>
+
+      <div class="ks-ai-chat" id="ks-ai-chat"></div>
+      
+      <div class="ks-ai-status-row">
+        <span class="ks-ai-status" id="ks-ai-action-status"></span>
+      </div>
+      
+      <div class="ks-ai-input-area">
+        <div class="ks-ai-input-row">
+          <button class="ks-ai-plus" id="ks-ai-plus" type="button" title="Actions">➕</button>
+          <input id="ks-ai-input" type="text" placeholder="${t.askAboutVideo}" autocomplete="off">
+          <button class="ks-ai-send" id="ks-ai-send" type="button" title="Send">➤</button>
+        </div>
+      </div>
+      
+      <div class="ks-ai-actions" id="ks-ai-actions" aria-hidden="true">
+        <button class="ks-ai-action" id="ks-ai-summary" type="button">
+          <span class="ks-ai-action-icon">📋</span>
+          <span class="ks-ai-action-text">${t.summary}</span>
+          <small>${t.summaryDesc}</small>
+        </button>
+        <button class="ks-ai-action" id="ks-ai-image-generate" type="button">
+          <span class="ks-ai-action-icon">🎨</span>
+          <span class="ks-ai-action-text">${t.generateImage}</span>
+          <small>${t.generateImageDesc}</small>
+        </button>
+        <button class="ks-ai-action" id="ks-ai-image-analyze" type="button">
+          <span class="ks-ai-action-icon">🔍</span>
+          <span class="ks-ai-action-text">${t.analyzeImage}</span>
+          <small>${t.analyzeImageDesc}</small>
+        </button>
+        <div class="ks-ai-actions-divider"></div>
+        <button class="ks-ai-secondary" id="ks-ai-load" type="button">🔄 ${t.reloadTranscript}</button>
+        <button class="ks-ai-danger" id="ks-ai-clear" type="button">🗑️ ${t.clearChat}</button>
+      </div>
+      <input id="ks-ai-image-input" type="file" accept="image/*" hidden>
+    </div>
+  `;
+
+  const style = document.createElement('style');
+  style.id = 'ks-ai-style';
+  style.textContent = `
+    @import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Noto+Sans+Arabic:wght@400;500;600;700&family=Noto+Sans+Kurdish:wght@400;500;600;700&display=swap');
+    #ks-ai-root {
+      --ks-ai-bg: #0a0f13;
+      --ks-ai-panel: #0f161c;
+      --ks-ai-surface: #162029;
+      --ks-ai-border: rgba(255, 255, 255, 0.1);
+      --ks-ai-text: #f0f4f8;
+      --ks-ai-muted: #8a96a3;
+      --ks-ai-accent: #6ee7b7;
+      --ks-ai-accent-strong: #34d399;
+      --ks-ai-accent-soft: rgba(110, 231, 183, 0.15);
+      --ks-ai-shadow: rgba(0, 0, 0, 0.6);
+      --ks-ai-radius: 16px;
+      font-family: "Space Grotesk", "Noto Sans Kurdish", "Noto Sans Arabic", "Segoe UI", system-ui, sans-serif;
+      font-size: 17px;
+    }
+    #ks-ai-root * { box-sizing: border-box; }
+    #ks-ai-root {
+      position: fixed;
+      right: 24px;
+      bottom: 24px;
+      z-index: 2147483647;
+      color: var(--ks-ai-text);
+    }
+    /* RTL Support for Arabic and Kurdish */
+    #ks-ai-root[dir="rtl"] {
+      right: auto;
+      left: 24px;
+    }
+    /* Panel is centered so no RTL needed for position */
+    #ks-ai-root[dir="rtl"] .ks-ai-panel {
+      right: auto;
+      left: 50%;
+      transform: translate(-50%, -50%) scale(0.96);
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-panel.is-open {
+      transform: translate(-50%, -50%) scale(1);
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-model-select-wrap {
+      flex-direction: row-reverse;
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-input-row {
+      direction: rtl;
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-msg--user {
+      align-self: flex-start;
+      border-radius: 18px 18px 4px 18px;
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-msg--assistant {
+      align-self: flex-end;
+    }
+    
+    .ks-ai-fab {
+      width: 64px;
+      height: 64px;
+      border-radius: 20px;
+      border: none;
+      cursor: pointer;
+      background: linear-gradient(135deg, #6ee7b7 0%, #3b82f6 100%);
+      color: #0a0f13;
+      font-weight: 700;
+      font-size: 1.1rem;
+      letter-spacing: 0.5px;
+      box-shadow: 0 10px 40px rgba(110, 231, 183, 0.4), 0 4px 12px rgba(0, 0, 0, 0.3);
+      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .ks-ai-fab:hover {
+      transform: translateY(-3px) scale(1.05);
+      box-shadow: 0 14px 50px rgba(110, 231, 183, 0.5), 0 6px 16px rgba(0, 0, 0, 0.4);
+    }
+    .ks-ai-fab:active {
+      transform: translateY(-1px) scale(0.98);
+    }
+    .ks-ai-panel {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%) scale(0.96);
+      width: min(900px, calc(100vw - 32px));
+      max-width: calc(100vw - 32px);
+      height: min(95vh, 900px);
+      max-height: 95vh;
+      display: flex;
+      flex-direction: column;
+      background: linear-gradient(180deg, rgba(15, 22, 28, 0.98) 0%, rgba(10, 15, 19, 0.99) 100%);
+      border: 1px solid var(--ks-ai-border);
+      border-radius: 24px;
+      box-shadow: 0 25px 100px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(110, 231, 183, 0.2);
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+      transition: all 0.35s cubic-bezier(0.4, 0, 0.2, 1);
+      font-size: 16px;
+      z-index: 2147483647;
+    }
+    .ks-ai-panel.is-open {
+      opacity: 1;
+      transform: translate(-50%, -50%) scale(1);
+      pointer-events: auto;
+    }
+    /* Overlay backdrop */
+    .ks-ai-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      backdrop-filter: blur(8px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.3s ease;
+      z-index: 2147483646;
+    }
+    .ks-ai-backdrop.is-open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .ks-ai-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 18px;
+      background: linear-gradient(180deg, rgba(22, 32, 40, 0.98) 0%, rgba(16, 24, 30, 0.95) 100%);
+      border-bottom: 1px solid var(--ks-ai-border);
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .ks-ai-header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex: 1;
+    }
+    .ks-ai-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      background: linear-gradient(135deg, #6ee7b7 0%, #3b82f6 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    .ks-ai-model-selector {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .ks-ai-model-selector select {
+      flex: 1;
+      min-width: 180px;
+      max-width: 280px;
+      background: rgba(25, 38, 48, 0.95);
+      border: 2px solid rgba(110, 231, 183, 0.25);
+      color: var(--ks-ai-text);
+      border-radius: 10px;
+      padding: 8px 32px 8px 14px;
+      font-size: 0.95rem;
+      font-weight: 500;
+      cursor: pointer;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='%236ee7b7'%3E%3Cpath d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 12px center;
+    }
+    .ks-ai-model-selector select:focus {
+      outline: none;
+      border-color: var(--ks-ai-accent);
+    }
+    .ks-ai-refresh-mini {
+      padding: 10px 12px;
+      background: rgba(110, 231, 183, 0.1);
+      border: 1px solid rgba(110, 231, 183, 0.2);
+      border-radius: 10px;
+      color: var(--ks-ai-accent);
+      cursor: pointer;
+      font-size: 1.1rem;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-refresh-mini:hover {
+      background: rgba(110, 231, 183, 0.2);
+      transform: rotate(180deg);
+    }
+    .ks-ai-provider-badge {
+      font-size: 0.85rem;
+      color: var(--ks-ai-accent);
+      background: var(--ks-ai-accent-soft);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .ks-ai-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    
+    /* Warning Banner */
+    .ks-ai-warning {
+      background: linear-gradient(90deg, rgba(251, 191, 36, 0.15) 0%, rgba(245, 158, 11, 0.1) 100%);
+      border-left: 4px solid #fbbf24;
+      padding: 10px 16px;
+      font-size: 0.9rem;
+      color: #fbbf24;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 500;
+      flex-shrink: 0;
+    }
+    #ks-ai-root[dir="rtl"] .ks-ai-warning {
+      border-left: none;
+      border-right: 4px solid #fbbf24;
+    }
+    .ks-ai-icon {
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(30, 41, 50, 0.8);
+      color: var(--ks-ai-text);
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-size: 0.9rem;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-icon:hover {
+      background: rgba(110, 231, 183, 0.15);
+      border-color: rgba(110, 231, 183, 0.3);
+      transform: translateY(-1px);
+    }
+    .ks-ai-close {
+      border: none;
+      background: rgba(239, 68, 68, 0.15);
+      color: #ef4444;
+      font-size: 1rem;
+      cursor: pointer;
+      width: 36px;
+      height: 36px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-close:hover {
+      background: rgba(239, 68, 68, 0.25);
+      transform: scale(1.05);
+    }
+    
+    .ks-ai-settings {
+      padding: 20px;
+      border-bottom: 1px solid var(--ks-ai-border);
+      background: rgba(12, 19, 24, 0.6);
+      max-height: 60vh;
+      overflow-y: auto;
+    }
+    .ks-ai-settings-section {
+      margin-bottom: 20px;
+      padding-bottom: 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .ks-ai-settings-section:last-child {
+      border-bottom: none;
+      margin-bottom: 0;
+    }
+    .ks-ai-settings-title {
+      font-size: 0.9rem;
+      font-weight: 600;
+      color: var(--ks-ai-accent);
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .ks-ai-settings-grid {
+      display: grid;
+      gap: 16px;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    }
+    .ks-ai-field {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .ks-ai-field span {
+      font-size: 0.95rem;
+      color: var(--ks-ai-muted);
+      font-weight: 600;
+    }
+    .ks-ai-field input,
+    .ks-ai-field select {
+      width: 100%;
+      border-radius: 14px;
+      border: 2px solid rgba(255, 255, 255, 0.1);
+      padding: 14px 16px;
+      background: rgba(25, 38, 48, 0.9);
+      font-size: 1rem;
+      color: var(--ks-ai-text);
+      font-size: 0.9rem;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-field input:focus,
+    .ks-ai-field select:focus {
+      outline: none;
+      border-color: var(--ks-ai-accent);
+      box-shadow: 0 0 0 3px rgba(110, 231, 183, 0.15);
+    }
+    .ks-ai-model-select-wrap {
+      display: flex;
+      gap: 8px;
+    }
+    .ks-ai-model-select-wrap select {
+      flex: 1;
+    }
+    .ks-ai-refresh-btn {
+      padding: 10px 14px;
+      background: rgba(110, 231, 183, 0.1);
+      border: 1px solid rgba(110, 231, 183, 0.2);
+      border-radius: 12px;
+      color: var(--ks-ai-accent);
+      cursor: pointer;
+      font-size: 1rem;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-refresh-btn:hover {
+      background: rgba(110, 231, 183, 0.2);
+      transform: rotate(180deg);
+    }
+    .ks-ai-settings-row {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .ks-ai-settings-status {
+      font-size: 0.85rem;
+      color: var(--ks-ai-muted);
+    }
+    .ks-ai-video {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 14px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--ks-ai-border);
+      background: linear-gradient(180deg, rgba(18, 27, 34, 0.8) 0%, rgba(13, 20, 25, 0.6) 100%);
+      flex-shrink: 0;
+    }
+    .ks-ai-video-thumb {
+      width: 80px;
+      height: 56px;
+      border-radius: 12px;
+      overflow: hidden;
+      background: rgba(10, 14, 17, 0.5);
+      display: none;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+    .ks-ai-video-thumb img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .ks-ai-video-meta {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .ks-ai-video-title {
+      font-size: 1.2rem;
+      font-weight: 700;
+      line-height: 1.5;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    .ks-ai-video-links {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+    }
+    .ks-ai-video-link {
+      font-size: 0.8rem;
+      color: var(--ks-ai-accent);
+      text-decoration: none;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .ks-ai-video-link:hover {
+      text-decoration: underline;
+    }
+    .ks-ai-video-status {
+      font-size: 0.8rem;
+      color: var(--ks-ai-muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .ks-ai-chat {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 16px;
+      overflow-y: auto;
+      min-height: 0;
+      background: linear-gradient(180deg, rgba(12, 18, 23, 0.95) 0%, rgba(8, 12, 16, 0.98) 100%);
+    }
+    .ks-ai-chat::-webkit-scrollbar {
+      width: 10px;
+    }
+    .ks-ai-chat::-webkit-scrollbar-track {
+      background: rgba(255, 255, 255, 0.02);
+      border-radius: 10px;
+    }
+    .ks-ai-chat::-webkit-scrollbar-thumb {
+      background: rgba(110, 231, 183, 0.25);
+      border-radius: 10px;
+      border: 2px solid transparent;
+      background-clip: padding-box;
+    }
+    .ks-ai-chat::-webkit-scrollbar-thumb:hover {
+      background: rgba(110, 231, 183, 0.4);
+    }
+    .ks-ai-msg {
+      max-width: 90%;
+      padding: 14px 18px;
+      border-radius: 20px;
+      font-size: 1.05rem;
+      line-height: 1.7;
+      animation: ks-ai-rise 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+      word-wrap: break-word;
+      white-space: pre-wrap;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.3);
+    }
+    .ks-ai-msg__meta {
+      font-size: 0.85rem;
+      color: var(--ks-ai-muted);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      opacity: 0.8;
+    }
+    .ks-ai-msg__meta .ks-ai-role {
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      font-weight: 700;
+      color: var(--ks-ai-accent);
+    }
+    .ks-ai-msg__content {
+      font-size: 1.15rem;
+      line-height: 1.9;
+    }
+    .ks-ai-msg__content a {
+      color: var(--ks-ai-accent);
+      text-decoration: underline;
+      word-break: break-word;
+    }
+    .ks-ai-msg__content pre {
+      margin: 10px 0 0;
+      background: rgba(8, 12, 16, 0.9);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 14px;
+      border-radius: 14px;
+      overflow-x: auto;
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+    }
+    .ks-ai-msg__content code {
+      font-family: "JetBrains Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+      background: rgba(110, 231, 183, 0.1);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 0.9em;
+    }
+    /* Markdown Styles */
+    .ks-ai-msg__content h1,
+    .ks-ai-msg__content h2,
+    .ks-ai-msg__content h3 {
+      margin: 12px 0 8px;
+      font-weight: 700;
+      color: var(--ks-ai-accent);
+    }
+    .ks-ai-msg__content h1 { font-size: 1.4em; }
+    .ks-ai-msg__content h2 { font-size: 1.25em; }
+    .ks-ai-msg__content h3 { font-size: 1.1em; }
+    .ks-ai-msg__content ul,
+    .ks-ai-msg__content ol {
+      margin: 8px 0;
+      padding-left: 20px;
+    }
+    .ks-ai-msg__content li {
+      margin: 4px 0;
+    }
+    .ks-ai-msg__content strong {
+      color: var(--ks-ai-accent);
+      font-weight: 700;
+    }
+    .ks-ai-msg__content em {
+      font-style: italic;
+    }
+    .ks-ai-msg__content a {
+      color: var(--ks-ai-accent);
+      text-decoration: underline;
+      word-break: break-word;
+    }
+    .ks-ai-msg__content a:hover {
+      opacity: 0.8;
+    }
+    .ks-ai-msg__content blockquote {
+      border-left: 3px solid var(--ks-ai-accent);
+      margin: 10px 0;
+      padding: 8px 16px;
+      background: rgba(110, 231, 183, 0.05);
+      border-radius: 0 8px 8px 0;
+    }
+    .ks-ai-msg--user {
+      align-self: flex-end;
+      background: linear-gradient(135deg, rgba(110, 231, 183, 0.95) 0%, rgba(52, 211, 153, 0.95) 100%);
+      color: #0a1f15;
+      border-bottom-right-radius: 6px;
+    }
+    .ks-ai-msg--assistant {
+      align-self: flex-start;
+      background: linear-gradient(135deg, rgba(30, 41, 50, 0.98) 0%, rgba(20, 30, 38, 0.98) 100%);
+      color: var(--ks-ai-text);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-bottom-left-radius: 6px;
+    }
+    .ks-ai-msg--system {
+      align-self: center;
+      background: rgba(20, 30, 36, 0.7);
+      color: var(--ks-ai-muted);
+      border: 1px dashed rgba(110, 231, 183, 0.25);
+      font-size: 0.85rem;
+      text-align: center;
+      padding: 12px 20px;
+    }
+    .ks-ai-msg--system button {
+      margin-top: 10px;
+      background: var(--ks-ai-accent);
+      color: #0a1f15;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      cursor: pointer;
+      font-weight: 600;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-msg--system button:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 4px 12px rgba(110, 231, 183, 0.3);
+    }
+    .ks-ai-msg.is-typing {
+      font-style: italic;
+      color: var(--ks-ai-muted);
+    }
+    .ks-ai-typing-dots {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .ks-ai-typing-dots span {
+      width: 6px;
+      height: 6px;
+      background: rgba(134, 242, 193, 0.9);
+      border-radius: 50%;
+      animation: ks-ai-bounce 1.1s infinite ease-in-out;
+    }
+    .ks-ai-typing-dots span:nth-child(2) { animation-delay: 0.15s; }
+    .ks-ai-typing-dots span:nth-child(3) { animation-delay: 0.3s; }
+    .ks-ai-status-row {
+      padding: 8px 20px;
+      min-height: 24px;
+      background: rgba(10, 15, 19, 0.8);
+      border-top: 1px solid rgba(255, 255, 255, 0.05);
+    }
+    .ks-ai-status {
+      font-size: 0.85rem;
+      color: var(--ks-ai-muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .ks-ai-status.is-error {
+      color: #f87171;
+    }
+    .ks-ai-status.is-success {
+      color: #6ee7b7;
+    }
+    .ks-ai-input-area {
+      padding: 14px 18px 18px;
+      background: linear-gradient(180deg, rgba(12, 18, 23, 0.9) 0%, rgba(8, 12, 16, 0.95) 100%);
+      border-top: 1px solid var(--ks-ai-border);
+      flex-shrink: 0;
+    }
+    .ks-ai-input-row {
+      display: grid;
+      grid-template-columns: 44px 1fr 44px;
+      gap: 10px;
+      align-items: center;
+    }
+    .ks-ai-input-row input {
+      border-radius: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.12);
+      padding: 12px 16px;
+      background: rgba(25, 38, 48, 0.95);
+      color: var(--ks-ai-text);
+      font-size: 1.05rem;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-input-row input:focus {
+      outline: none;
+      border-color: var(--ks-ai-accent);
+      box-shadow: 0 0 0 4px rgba(110, 231, 183, 0.1);
+    }
+    .ks-ai-input-row input::placeholder {
+      color: var(--ks-ai-muted);
+      opacity: 0.7;
+    }
+    .ks-ai-plus,
+    .ks-ai-send {
+      width: 44px;
+      height: 44px;
+      border-radius: 14px;
+      border: none;
+      cursor: pointer;
+      background: rgba(35, 48, 58, 0.95);
+      color: var(--ks-ai-text);
+      font-weight: 600;
+      font-size: 1.2rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-plus:hover {
+      background: rgba(110, 231, 183, 0.15);
+      transform: scale(1.05);
+    }
+    .ks-ai-send {
+      background: linear-gradient(135deg, #6ee7b7 0%, #34d399 100%);
+      color: #0a1f15;
+      box-shadow: 0 4px 16px rgba(110, 231, 183, 0.3);
+    }
+    .ks-ai-send:hover {
+      transform: scale(1.05);
+      box-shadow: 0 6px 20px rgba(110, 231, 183, 0.4);
+    }
+    .ks-ai-actions {
+      position: absolute;
+      left: 20px;
+      right: 20px;
+      bottom: 90px;
+      background: rgba(12, 18, 23, 0.98);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 20px;
+      padding: 16px;
+      display: grid;
+      gap: 10px;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      opacity: 0;
+      transform: translateY(15px);
+      pointer-events: none;
+      transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+      backdrop-filter: blur(20px);
+    }
+    .ks-ai-actions.is-open {
+      opacity: 1;
+      transform: translateY(0);
+      pointer-events: auto;
+    }
+    .ks-ai-actions button {
+      border-radius: 14px;
+      border: none;
+      background: var(--ks-ai-accent);
+      color: #0a1f15;
+      font-weight: 600;
+      padding: 12px 16px;
+      cursor: pointer;
+      font-size: 0.9rem;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-action {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      text-align: left;
+      padding: 16px;
+      background: linear-gradient(135deg, rgba(30, 41, 50, 0.95) 0%, rgba(20, 30, 38, 0.95) 100%);
+      color: var(--ks-ai-text);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      transition: all 0.2s ease;
+    }
+    .ks-ai-action:hover {
+      transform: translateY(-2px);
+      border-color: rgba(110, 231, 183, 0.2);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    }
+    .ks-ai-action-icon {
+      font-size: 1.5rem;
+    }
+    .ks-ai-action-text {
+      font-size: 1.05rem;
+      font-weight: 600;
+    }
+    .ks-ai-action small {
+      font-size: 0.8rem;
+      color: var(--ks-ai-muted);
+      font-weight: 400;
+      line-height: 1.4;
+    }
+    .ks-ai-actions-divider {
+      grid-column: 1 / -1;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.08);
+      margin: 8px 0;
+    }
+    .ks-ai-actions .ks-ai-secondary {
+      background: rgba(30, 41, 50, 0.9);
+      color: var(--ks-ai-text);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+    .ks-ai-actions .ks-ai-secondary:hover {
+      background: rgba(40, 51, 60, 0.9);
+      border-color: rgba(110, 231, 183, 0.2);
+    }
+    .ks-ai-actions .ks-ai-danger {
+      background: linear-gradient(135deg, #f87171 0%, #ef4444 100%);
+      color: #fff;
+    }
+    .ks-ai-actions .ks-ai-danger:hover {
+      box-shadow: 0 4px 16px rgba(239, 68, 68, 0.3);
+    }
+    .ks-ai-primary {
+      background: linear-gradient(135deg, #6ee7b7 0%, #34d399 100%);
+      color: #0a1f15;
+      border: none;
+      border-radius: 12px;
+      padding: 10px 20px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .ks-ai-primary:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 8px 24px rgba(110, 231, 183, 0.3);
+    }
+    .ks-ai-secondary {
+      background: rgba(30, 41, 50, 0.9);
+      color: var(--ks-ai-text);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 12px;
+      padding: 10px 16px;
+      cursor: pointer;
+      transition: all 0.2s ease;
+      font-size: 0.9rem;
+    }
+    .ks-ai-secondary:hover {
+      background: rgba(40, 51, 60, 0.9);
+      border-color: rgba(110, 231, 183, 0.2);
+    }
+    @keyframes ks-ai-rise {
+      from {
+        opacity: 0;
+        transform: translateY(6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+    @keyframes ks-ai-bounce {
+      0%, 80%, 100% { transform: scale(0); }
+      40% { transform: scale(1); }
+    }
+    @media (max-width: 768px) {
+      #ks-ai-root {
+        right: 16px;
+        bottom: 16px;
+      }
+      #ks-ai-root[dir="rtl"] {
+        right: auto;
+        left: 16px;
+      }
+      .ks-ai-fab {
+        width: 56px;
+        height: 56px;
+      }
+      .ks-ai-panel {
+        width: calc(100vw - 32px);
+        height: calc(100vh - 100px);
+        max-height: calc(100vh - 100px);
+        left: 50%;
+        transform: translate(-50%, -50%) scale(0.96);
+      }
+      .ks-ai-panel.is-open {
+        transform: translate(-50%, -50%) scale(1);
+      }
+      .ks-ai-settings-grid {
+        grid-template-columns: 1fr;
+      }
+      .ks-ai-actions {
+        grid-template-columns: 1fr;
+      }
+      .ks-ai-actions-divider {
+        grid-column: 1;
+      }
+      }
+      .ks-ai-actions {
+        grid-template-columns: 1fr;
+      }
+    }
+  `;
+
+  (document.head || document.documentElement).appendChild(style);
+  (document.body || document.documentElement).appendChild(root);
+
+  aiUi = {
+    root,
+    panel: root.querySelector('#ks-ai-panel'),
+    backdrop: root.querySelector('#ks-ai-backdrop'),
+    fab: root.querySelector('#ks-ai-fab'),
+    close: root.querySelector('#ks-ai-close'),
+    providerBadge: root.querySelector('#ks-ai-provider-badge'),
+    model: root.querySelector('#ks-ai-model'),
+    refreshModels: root.querySelector('#ks-ai-refresh-models'),
+    settingsToggle: root.querySelector('#ks-ai-settings-toggle'),
+    settingsPanel: root.querySelector('#ks-ai-settings'),
+    provider: root.querySelector('#ks-ai-provider'),
+    apiKey: root.querySelector('#ks-ai-key'),
+    baseUrl: root.querySelector('#ks-ai-base'),
+    imageProvider: root.querySelector('#ks-ai-image-provider'),
+    imageModel: root.querySelector('#ks-ai-image-model'),
+    geminiKey: root.querySelector('#ks-ai-gemini-key'),
+    save: root.querySelector('#ks-ai-save'),
+    settingsStatus: root.querySelector('#ks-ai-settings-status'),
+    context: root.querySelector('#ks-ai-context'),
+    outputLanguage: root.querySelector('#ks-ai-lang'),
+    transcriptStatus: root.querySelector('#ks-ai-transcript-status'),
+    videoTitle: root.querySelector('#ks-ai-video-title'),
+    videoLink: root.querySelector('#ks-ai-video-link'),
+    videoThumbWrap: root.querySelector('#ks-ai-video-thumb-wrap'),
+    videoThumb: root.querySelector('#ks-ai-video-thumb'),
+    chat: root.querySelector('#ks-ai-chat'),
+    actionStatus: root.querySelector('#ks-ai-action-status'),
+    input: root.querySelector('#ks-ai-input'),
+    send: root.querySelector('#ks-ai-send'),
+    plus: root.querySelector('#ks-ai-plus'),
+    actions: root.querySelector('#ks-ai-actions'),
+    actionSummary: root.querySelector('#ks-ai-summary'),
+    actionImageGenerate: root.querySelector('#ks-ai-image-generate'),
+    actionImageAnalyze: root.querySelector('#ks-ai-image-analyze'),
+    loadTranscript: root.querySelector('#ks-ai-load'),
+    clear: root.querySelector('#ks-ai-clear'),
+    imageInput: root.querySelector('#ks-ai-image-input')
+  };
+
+  aiUi.fab.addEventListener('click', () => toggleAiPanel());
+  aiUi.close.addEventListener('click', () => toggleAiPanel(false));
+  aiUi.backdrop?.addEventListener('click', () => toggleAiPanel(false));
+  aiUi.settingsToggle.addEventListener('click', () => {
+    const nextState = aiUi.settingsPanel.hasAttribute('hidden');
+    if (nextState) {
+      aiUi.settingsPanel.removeAttribute('hidden');
+    } else {
+      aiUi.settingsPanel.setAttribute('hidden', '');
+    }
+  });
+  aiUi.refreshModels.addEventListener('click', () => {
+    refreshModelsForProvider(aiUi.provider.value, readAiSettingsFromUi(), aiUi.model.value);
+  });
+  aiUi.save.addEventListener('click', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    setAiSettingsStatus('Settings saved.', 'success');
+    refreshModelsForProvider(settingsToSave.provider, settingsToSave, settingsToSave.model);
+    refreshImageModelsForProvider(settingsToSave.imageProvider, settingsToSave, settingsToSave.imageModel);
+  });
+  aiUi.loadTranscript.addEventListener('click', () => {
+    loadAiTranscript(true);
+  });
+  aiUi.actionSummary.addEventListener('click', () => {
+    toggleAiActionsMenu(false);
+    runAiSummary();
+  });
+  aiUi.actionImageGenerate.addEventListener('click', () => {
+    toggleAiActionsMenu(false);
+    runAiImageGenerate();
+  });
+  aiUi.actionImageAnalyze.addEventListener('click', () => {
+    toggleAiActionsMenu(false);
+    if (aiUi.imageInput) aiUi.imageInput.click();
+  });
+  aiUi.clear.addEventListener('click', () => {
+    clearAiChat();
+    setAiOutput('');
+    setAiStatus('Chat cleared.', 'success');
+  });
+  aiUi.provider.addEventListener('change', () => {
+    updateAiProviderFields();
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    refreshModelsForProvider(settingsToSave.provider, settingsToSave, settingsToSave.model);
+  });
+  aiUi.apiKey.addEventListener('change', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    refreshModelsForProvider(settingsToSave.provider, settingsToSave, settingsToSave.model);
+    const imageProvider = settingsToSave.imageProvider;
+    if (imageProvider === 'openai' || imageProvider === AI_IMAGE_PROVIDER_AUTO) {
+      refreshImageModelsForProvider(imageProvider, settingsToSave, settingsToSave.imageModel);
+    }
+  });
+  aiUi.baseUrl.addEventListener('change', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    if (settingsToSave.provider === 'custom') {
+      refreshModelsForProvider(settingsToSave.provider, settingsToSave, settingsToSave.model);
+    }
+  });
+  aiUi.imageProvider.addEventListener('change', () => {
+    updateAiImageProviderFields();
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    refreshImageModelsForProvider(settingsToSave.imageProvider, settingsToSave, settingsToSave.imageModel);
+  });
+  aiUi.model.addEventListener('change', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+  });
+  aiUi.imageModel.addEventListener('change', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+  });
+  aiUi.geminiKey.addEventListener('change', () => {
+    const settingsToSave = readAiSettingsFromUi();
+    saveAiSettings(settingsToSave);
+    const imageProvider = settingsToSave.imageProvider;
+    if (imageProvider === 'gemini' || imageProvider === AI_IMAGE_PROVIDER_AUTO) {
+      refreshImageModelsForProvider(imageProvider, settingsToSave, settingsToSave.imageModel);
+    }
+  });
+  aiUi.plus.addEventListener('click', () => toggleAiActionsMenu());
+  aiUi.send.addEventListener('click', () => runAiChat());
+  aiUi.input.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      runAiChat();
+    }
+  });
+  aiUi.imageInput.addEventListener('change', () => {
+    const file = aiUi.imageInput?.files?.[0];
+    if (file) {
+      runAiImageAnalyze(file);
+    }
+    aiUi.imageInput.value = '';
+  });
+
+  populateAiOptions();
+  loadAiSettings().then((settingsToLoad) => {
+    applyAiSettingsToUi(settingsToLoad);
+  });
+}
+
+function removeAiUi() {
+  if (!aiUi?.root) return;
+  const style = document.getElementById('ks-ai-style');
+  if (style) style.remove();
+  aiUi.root.remove();
+  aiUi = null;
+}
+
+function toggleAiPanel(open) {
+  if (!aiUi?.panel) return;
+  const shouldOpen = open ?? !aiUi.panel.classList.contains('is-open');
+  aiUi.panel.classList.toggle('is-open', shouldOpen);
+  aiUi.backdrop?.classList.toggle('is-open', shouldOpen);
+  aiUi.panel.setAttribute('aria-hidden', String(!shouldOpen));
+  if (shouldOpen) {
+    toggleAiActionsMenu(false);
+    aiUi.input?.focus();
+    loadAiTranscript(false);
+  }
+}
+
+function toggleAiActionsMenu(open) {
+  if (!aiUi?.actions) return;
+  const shouldOpen = open ?? !aiUi.actions.classList.contains('is-open');
+  aiUi.actions.classList.toggle('is-open', shouldOpen);
+  aiUi.actions.setAttribute('aria-hidden', String(!shouldOpen));
+}
+
+function populateAiOptions() {
+  if (!aiUi) return;
+  aiUi.provider.innerHTML = '';
+  AI_PROVIDERS.forEach((provider) => {
+    const option = document.createElement('option');
+    option.value = provider.id;
+    option.textContent = provider.label;
+    aiUi.provider.appendChild(option);
+  });
+
+  aiUi.imageProvider.innerHTML = '';
+  AI_IMAGE_PROVIDERS.forEach((provider) => {
+    const option = document.createElement('option');
+    option.value = provider.id;
+    option.textContent = provider.label;
+    aiUi.imageProvider.appendChild(option);
+  });
+  updateImageModelSelectOptions([], AI_IMAGE_MODEL_AUTO);
+
+  aiUi.outputLanguage.innerHTML = '';
+  AI_LANGUAGE_OPTIONS.forEach((item) => {
+    const option = document.createElement('option');
+    option.value = item.value;
+    option.textContent = item.label;
+    aiUi.outputLanguage.appendChild(option);
+  });
+}
+
+function updateModelSelectOptions(models, selectedModel) {
+  if (!aiUi) return;
+  const t = getAiUiLang();
+  const uniqueModels = dedupeList(models || []);
+  aiUi.model.innerHTML = '';
+  const autoOption = document.createElement('option');
+  autoOption.value = AI_MODEL_AUTO;
+  autoOption.textContent = t.autoModels;
+  aiUi.model.appendChild(autoOption);
+
+  uniqueModels.forEach((model) => {
+    const option = document.createElement('option');
+    option.value = model;
+    option.textContent = model;
+    aiUi.model.appendChild(option);
+  });
+
+  if (selectedModel && selectedModel !== AI_MODEL_AUTO && !uniqueModels.includes(selectedModel)) {
+    const option = document.createElement('option');
+    option.value = selectedModel;
+    option.textContent = selectedModel;
+    aiUi.model.appendChild(option);
+  }
+
+  const targetValue = selectedModel && (selectedModel === AI_MODEL_AUTO || uniqueModels.includes(selectedModel))
+    ? selectedModel
+    : AI_MODEL_AUTO;
+  aiUi.model.value = targetValue;
+}
+
+function isImagenModel(modelId) {
+  return /imagen|image/i.test(String(modelId || ''));
+}
+
+function updateImageModelSelectOptions(models, selectedModel) {
+  if (!aiUi) return;
+  const uniqueModels = dedupeList(models || []);
+  aiUi.imageModel.innerHTML = '';
+  const autoOption = document.createElement('option');
+  autoOption.value = AI_IMAGE_MODEL_AUTO;
+  autoOption.textContent = 'Auto (best available)';
+  aiUi.imageModel.appendChild(autoOption);
+
+  uniqueModels.forEach((model) => {
+    const option = document.createElement('option');
+    option.value = model;
+    option.textContent = model;
+    aiUi.imageModel.appendChild(option);
+  });
+
+  if (selectedModel && selectedModel !== AI_IMAGE_MODEL_AUTO && !uniqueModels.includes(selectedModel)) {
+    const option = document.createElement('option');
+    option.value = selectedModel;
+    option.textContent = selectedModel;
+    aiUi.imageModel.appendChild(option);
+  }
+
+  const targetValue = selectedModel && (selectedModel === AI_IMAGE_MODEL_AUTO || uniqueModels.includes(selectedModel))
+    ? selectedModel
+    : AI_IMAGE_MODEL_AUTO;
+  aiUi.imageModel.value = targetValue;
+}
+
+async function refreshImageModelsForProvider(providerId, settingsToUse, selectedModel) {
+  if (!aiUi) return;
+  setAiSettingsStatus('Loading image models...');
+  const models = await fetchImageModelsForProvider(providerId, settingsToUse);
+  aiState.imageModelsByProvider[providerId] = models;
+  updateImageModelSelectOptions(models, selectedModel || settingsToUse.imageModel);
+  if (models.length > 0) {
+    setAiSettingsStatus(`Image models loaded (${models.length}).`, 'success');
+  } else {
+    setAiSettingsStatus('Using default image model.', 'info');
+  }
+}
+
+async function refreshModelsForProvider(providerId, settingsToUse, selectedModel) {
+  if (!aiUi) return;
+  setAiSettingsStatus('Loading models...');
+  const models = await fetchModelsForProvider(providerId, settingsToUse);
+  aiState.modelsByProvider[providerId] = models;
+  updateModelSelectOptions(models, selectedModel || settingsToUse.model);
+  if (models.length > 0) {
+    setAiSettingsStatus(`Models loaded (${models.length}).`, 'success');
+  } else {
+    setAiSettingsStatus('Using default model.', 'info');
+  }
+}
+
+function applyAiSettingsToUi(settingsToUse) {
+  if (!aiUi) return;
+  aiUi.provider.value = settingsToUse.provider;
+  aiUi.model.value = settingsToUse.model;
+  aiUi.apiKey.value = settingsToUse.apiKey;
+  aiUi.baseUrl.value = settingsToUse.baseUrl;
+  aiUi.imageProvider.value = settingsToUse.imageProvider || AI_IMAGE_PROVIDER_AUTO;
+  aiUi.imageModel.value = settingsToUse.imageModel || AI_IMAGE_MODEL_AUTO;
+  aiUi.geminiKey.value = settingsToUse.geminiKey || '';
+  aiUi.outputLanguage.value = settingsToUse.outputLanguage;
+  aiUi.context.value = settingsToUse.contextMode;
+
+  // Apply RTL for Arabic and Kurdish
+  const lang = normalizeLang(settings.Tolanguagevalue);
+  const isRtl = lang === 'ar' || lang === 'ckb' || lang === 'fa' || lang === 'ur';
+  aiUi.root.setAttribute('dir', isRtl ? 'rtl' : 'ltr');
+
+  // Update UI translations
+  updateAiUiTranslations();
+
+  updateAiProviderFields();
+  updateAiImageProviderFields();
+  refreshModelsForProvider(settingsToUse.provider, settingsToUse, settingsToUse.model);
+  refreshImageModelsForProvider(settingsToUse.imageProvider || AI_IMAGE_PROVIDER_AUTO, settingsToUse, settingsToUse.imageModel);
+}
+
+// Update UI text based on current language
+function updateAiUiTranslations() {
+  if (!aiUi) return;
+  const t = getAiUiLang();
+
+  // Update placeholders and labels
+  if (aiUi.input) aiUi.input.placeholder = t.askAboutVideo;
+  if (aiUi.providerBadge) aiUi.providerBadge.textContent = getProviderById(aiUi.provider.value)?.label || t.auto;
+
+  // Update buttons with data attributes
+  const refreshBtn = aiUi.root.querySelector('#ks-ai-refresh-models');
+  if (refreshBtn) refreshBtn.title = t.refreshModels;
+
+  const settingsToggle = aiUi.root.querySelector('#ks-ai-settings-toggle');
+  if (settingsToggle) settingsToggle.title = t.settings;
+
+  const closeBtn = aiUi.root.querySelector('#ks-ai-close');
+  if (closeBtn) closeBtn.setAttribute('aria-label', t.close);
+}
+
+function readAiSettingsFromUi() {
+  return {
+    enabled: aiEnabled,
+    provider: aiUi.provider.value,
+    model: aiUi.model.value,
+    apiKey: aiUi.apiKey.value.trim(),
+    baseUrl: aiUi.baseUrl.value.trim(),
+    imageProvider: aiUi.imageProvider.value,
+    imageModel: (aiUi.imageModel.value || AI_IMAGE_MODEL_AUTO).trim(),
+    geminiKey: aiUi.geminiKey.value.trim(),
+    outputLanguage: aiUi.outputLanguage.value,
+    contextMode: aiUi.context.value
+  };
+}
+
+function updateAiProviderFields() {
+  if (!aiUi) return;
+  const providerId = aiUi.provider.value;
+  const provider = getProviderById(providerId);
+  if (!provider) return;
+  const isAuto = providerId === AI_PROVIDER_AUTO;
+  const isCustom = providerId === 'custom';
+  aiUi.baseUrl.disabled = !isAuto && !isCustom;
+  aiUi.apiKey.disabled = (!isAuto && !isCustom && !provider.requiresKey);
+}
+
+function updateAiImageProviderFields() {
+  if (!aiUi) return;
+  const providerId = aiUi.imageProvider.value;
+  const isAuto = providerId === 'auto';
+  const isOpenAi = providerId === 'openai';
+  const isGemini = providerId === 'gemini';
+  aiUi.imageModel.disabled = false;
+  aiUi.geminiKey.disabled = !isAuto && !isGemini;
+  if (isOpenAi) {
+    aiUi.geminiKey.disabled = true;
+  }
+  if (providerId === 'pollinations') {
+    aiUi.imageModel.disabled = false;
+    aiUi.geminiKey.disabled = true;
+  }
+}
+
+function setModelToAuto() {
+  if (!aiUi) return;
+  aiUi.model.value = AI_MODEL_AUTO;
+  const settingsToSave = readAiSettingsFromUi();
+  saveAiSettings(settingsToSave);
+  setAiStatus('Model set to auto.', 'success');
+}
+
+function setAiStatus(text, type = 'info') {
+  if (!aiUi) return;
+  if (!text) {
+    aiUi.actionStatus.textContent = '';
+    aiUi.actionStatus.className = 'ks-ai-status';
+    return;
+  }
+  aiUi.actionStatus.textContent = text;
+  aiUi.actionStatus.className = 'ks-ai-status';
+  if (type === 'error') aiUi.actionStatus.classList.add('is-error');
+  if (type === 'success') aiUi.actionStatus.classList.add('is-success');
+}
+
+function setAiSettingsStatus(text, type = 'info') {
+  if (!aiUi) return;
+  if (!text) {
+    aiUi.settingsStatus.textContent = '';
+    return;
+  }
+  const t = getAiUiLang();
+  const prefixes = {
+    error: '❌ ',
+    success: '✅ ',
+    info: 'ℹ️ '
+  };
+  aiUi.settingsStatus.textContent = (prefixes[type] || '') + text;
+}
+
+function setAiTranscriptStatus(text) {
+  if (!aiUi) return;
+  const t = getAiUiLang();
+  // Add emoji prefixes for common states
+  const statusMap = {
+    [AI_NO_TRANSCRIPT_TEXT]: `⏳ ${t.noTranscript}`,
+    'Loading transcript...': `⏳ ${t.loading}`,
+    'Loaded': `✅ `
+  };
+  aiUi.transcriptStatus.textContent = statusMap[text] || text;
+}
+
+function setAiBusy(isBusy) {
+  if (!aiUi) return;
+  const buttons = [
+    aiUi.loadTranscript,
+    aiUi.actionSummary,
+    aiUi.actionImageGenerate,
+    aiUi.actionImageAnalyze,
+    aiUi.clear,
+    aiUi.send,
+    aiUi.plus
+  ];
+  buttons.forEach((button) => {
+    button.disabled = isBusy;
+    button.style.opacity = isBusy ? '0.6' : '1';
+  });
+  aiUi.input.disabled = isBusy;
+}
+
+function setAiOutput(text) {
+  aiState.lastOutput = text || '';
+}
+
+function clearAiChat() {
+  if (!aiUi) return;
+  aiUi.chat.innerHTML = '';
+  aiState.lastOutput = '';
+  aiState.noTranscriptNotice = false;
+}
+
+function scrollChatToBottom() {
+  if (!aiUi?.chat) return;
+  aiUi.chat.scrollTop = aiUi.chat.scrollHeight;
+}
+
+function formatChatTime(date = new Date()) {
+  try {
+    return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(date);
+  } catch {
+    const h = String(date.getHours()).padStart(2, '0');
+    const m = String(date.getMinutes()).padStart(2, '0');
+    return `${h}:${m}`;
+  }
+}
+
+function createMessageMeta(role) {
+  const meta = document.createElement('div');
+  meta.className = 'ks-ai-msg__meta';
+  const roleLabel = document.createElement('span');
+  roleLabel.className = 'ks-ai-role';
+  roleLabel.textContent = role === 'user' ? 'You' : role === 'assistant' ? 'AI' : 'System';
+  const time = document.createElement('span');
+  time.textContent = formatChatTime();
+  meta.appendChild(roleLabel);
+  meta.appendChild(time);
+  return meta;
+}
+
+function appendTextWithLinks(container, text) {
+  const urlRegex = /(https?:\/\/[^\s]+)/g;
+  const parts = String(text || '').split(urlRegex);
+  parts.forEach((part) => {
+    if (!part) return;
+    if (urlRegex.test(part)) {
+      const link = document.createElement('a');
+      link.href = part;
+      link.target = '_blank';
+      link.rel = 'noreferrer';
+      link.textContent = part;
+      container.appendChild(link);
+      return;
+    }
+    const lines = part.split('\n');
+    lines.forEach((line, index) => {
+      container.appendChild(document.createTextNode(line));
+      if (index < lines.length - 1) container.appendChild(document.createElement('br'));
+    });
+  });
+}
+
+function renderMessageContent(container, text) {
+  // Use markdown parser for rich formatting
+  const html = parseMarkdown(text);
+  container.innerHTML = html;
+}
+
+function appendChatMessage(role, text, options = {}) {
+  if (!aiUi) return null;
+  const message = document.createElement('div');
+  message.className = `ks-ai-msg ks-ai-msg--${role}`;
+  message.setAttribute('dir', 'auto');
+  if (!options.hideMeta) {
+    message.appendChild(createMessageMeta(role));
+  }
+  const content = document.createElement('div');
+  content.className = 'ks-ai-msg__content';
+  if (options.typing) {
+    message.classList.add('is-typing');
+    const dots = document.createElement('span');
+    dots.className = 'ks-ai-typing-dots';
+    dots.innerHTML = '<span></span><span></span><span></span>';
+    content.appendChild(dots);
+  } else if (options.html) {
+    content.innerHTML = options.html;
+  } else {
+    renderMessageContent(content, text);
+  }
+  message.appendChild(content);
+  aiUi.chat.appendChild(message);
+  scrollChatToBottom();
+  return message;
+}
+
+function appendImageMessage(role, imageUrl, caption) {
+  if (!aiUi || !imageUrl) return null;
+  const message = document.createElement('div');
+  message.className = `ks-ai-msg ks-ai-msg--${role}`;
+  message.setAttribute('dir', 'auto');
+  message.appendChild(createMessageMeta(role));
+  const content = document.createElement('div');
+  content.className = 'ks-ai-msg__content';
+  const img = document.createElement('img');
+  img.src = imageUrl;
+  img.alt = caption || 'Image';
+  img.style.width = '100%';
+  img.style.borderRadius = '10px';
+  img.style.display = 'block';
+  const label = document.createElement('div');
+  label.textContent = caption || '';
+  label.style.marginTop = '6px';
+  label.style.fontSize = '0.75rem';
+  label.style.color = 'var(--ks-ai-muted)';
+  content.appendChild(img);
+  if (caption) content.appendChild(label);
+  message.appendChild(content);
+  aiUi.chat.appendChild(message);
+  scrollChatToBottom();
+  return message;
+}
+
+function appendSystemMessage(text, action) {
+  if (!aiUi) return null;
+  const message = document.createElement('div');
+  message.className = 'ks-ai-msg ks-ai-msg--system';
+  message.setAttribute('dir', 'auto');
+  message.appendChild(createMessageMeta('system'));
+  const textNode = document.createElement('div');
+  textNode.className = 'ks-ai-msg__content';
+  renderMessageContent(textNode, text);
+  message.appendChild(textNode);
+  if (action?.label && action?.onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = action.label;
+    button.addEventListener('click', action.onClick);
+    message.appendChild(button);
+  }
+  aiUi.chat.appendChild(message);
+  scrollChatToBottom();
+  return message;
+}
+
+function appendTypingMessage() {
+  return appendChatMessage('assistant', '', { typing: true });
+}
+
+function appendVideoIntroMessage(info) {
+  if (!aiUi || !info) return;
+  const message = document.createElement('div');
+  message.className = 'ks-ai-msg ks-ai-msg--system';
+  message.setAttribute('dir', 'auto');
+  message.appendChild(createMessageMeta('system'));
+  const title = document.createElement('div');
+  title.textContent = info.title || 'Video';
+  const link = document.createElement('a');
+  link.href = info.url || '#';
+  link.textContent = 'Open video';
+  link.target = '_blank';
+  link.rel = 'noreferrer';
+  link.style.color = 'inherit';
+  link.style.display = 'block';
+  link.style.marginTop = '4px';
+  const content = document.createElement('div');
+  content.className = 'ks-ai-msg__content';
+  content.appendChild(title);
+  content.appendChild(link);
+  message.appendChild(content);
+  aiUi.chat.appendChild(message);
+  scrollChatToBottom();
+}
+
+function getMetaContent(selector) {
+  const element = document.querySelector(selector);
+  return element?.getAttribute('content')?.trim() || '';
+}
+
+function getWatchPageVideoId() {
+  const params = new URLSearchParams(window.location.search);
+  return params.get('v');
+}
+
+function getInlinePreviewPlayerRoot() {
+  return document.querySelector('#video-preview #inline-preview-player.html5-video-player');
+}
+
+function getInlinePreviewVideoId() {
+  const previewRoot = getInlinePreviewPlayerRoot();
+  const href = previewRoot?.querySelector('.ytp-title-link[href*="watch"]')?.getAttribute('href') || '';
+  return extractVideoIdFromUrl(href);
+}
+
+function getYouTubeVideoId() {
+  const watchId = getWatchPageVideoId();
+  if (watchId) return watchId;
+  const inlinePreviewId = getInlinePreviewVideoId();
+  if (inlinePreviewId) return inlinePreviewId;
+  if (hoverVideoId) return hoverVideoId;
+  return null;
+}
+
+function extractVideoIdFromUrl(url) {
+  try {
+    const parsed = new URL(url, window.location.href);
+    const v = parsed.searchParams.get('v');
+    if (v) return v;
+    const match = parsed.pathname.match(/\/(shorts|embed)\/([^/?]+)/);
+    if (match) return match[2];
+  } catch {
+  }
+  return '';
+}
+
+function setHoverPreviewContext(videoId, videoEl, cardEl = null) {
+  if (!videoId) return;
+  if (!videoEl) {
+    videoEl = findHoverPreviewVideo(cardEl) || null;
+  }
+  if (hoverVideoId === videoId && hoverVideoElement === videoEl && hoverCardElement === cardEl) return;
+  hoverVideoId = videoId;
+  hoverVideoElement = videoEl || hoverVideoElement;
+  hoverCardElement = cardEl || videoEl.closest('ytd-rich-item-renderer, ytd-rich-grid-media, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer');
+  if (videoEl) {
+    activeVideo = videoEl;
+  }
+  if (hoverPreviewTimer) clearTimeout(hoverPreviewTimer);
+  if (videoEl) {
+    hoverPreviewTimer = setTimeout(() => {
+      if (!getWatchPageVideoId() && hoverVideoId === videoId) {
+        main();
+      }
+    }, 200);
+  }
+}
+
+function clearHoverPreviewContext(expectedCard = null) {
+  if (expectedCard && hoverCardElement && expectedCard !== hoverCardElement) {
+    return;
+  }
+  hoverVideoId = null;
+  hoverVideoElement = null;
+  hoverCardElement = null;
+  if (hoverPreviewTimer) {
+    clearTimeout(hoverPreviewTimer);
+    hoverPreviewTimer = null;
+  }
+  if (!getWatchPageVideoId()) {
+    subtitleFetchRequestId++;
+    if (subtitleIntervalId) {
+      clearInterval(subtitleIntervalId);
+      subtitleIntervalId = null;
+    }
+    const box = document.getElementById('ckb-subtitle');
+    if (box) box.remove();
+    subtitles = null;
+    subtitlesAreTranslated = false;
+    activeVideo = null;
+  }
+}
+
+function findHoverPreviewVideo(card) {
+  const previewRoot = getInlinePreviewPlayerRoot();
+  const previewVideo = previewRoot?.querySelector('video.html5-main-video') || previewRoot?.querySelector('video');
+  if (previewVideo) return previewVideo;
+  if (!card) return null;
+  return card.querySelector('video') ||
+    card.querySelector('ytd-moving-thumbnail-renderer video') ||
+    card.querySelector('yt-image video');
+}
+
+function getHoverSubtitleContainer() {
+  if (!hoverCardElement || !hoverCardElement.isConnected) return null;
+  return hoverCardElement.querySelector('#dismissible') ||
+    hoverCardElement.querySelector('ytd-thumbnail') ||
+    hoverCardElement.querySelector('a#thumbnail') ||
+    hoverCardElement.querySelector('#thumbnail') ||
+    hoverCardElement;
+}
+
+function initHoverPreviewSupport() {
+  if (!window.location.hostname.includes('youtube.com')) return;
+  if (initHoverPreviewSupport._initialized) return;
+  initHoverPreviewSupport._initialized = true;
+
+  document.addEventListener('mouseover', (event) => {
+    if (!settings.translationEnabled) return;
+    if (getWatchPageVideoId()) return;
+    const target = event.target;
+    const card = target?.closest?.(
+      'ytd-rich-item-renderer, ytd-rich-grid-media, ytd-video-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer'
+    );
+    if (!card) return;
+    const anchor = card.querySelector('a#thumbnail[href*="watch"]') || card.querySelector('a[href*="watch"]');
+    const videoId = extractVideoIdFromUrl(anchor?.href || '');
+    if (!videoId) return;
+    let videoEl = findHoverPreviewVideo(card);
+    if (!videoEl) {
+      // On search/results pages preview video is created lazily; retry briefly.
+      setHoverPreviewContext(videoId, null, card);
+      let tries = 0;
+      const retry = setInterval(() => {
+        tries += 1;
+        videoEl = findHoverPreviewVideo(card);
+        if (videoEl) {
+          clearInterval(retry);
+          setHoverPreviewContext(videoId, videoEl, card);
+        } else if (tries >= 12 || hoverCardElement !== card) {
+          clearInterval(retry);
+        }
+      }, 150);
+      return;
+    }
+    setHoverPreviewContext(videoId, videoEl, card);
+    if (!card.__kcfsHoverBound) {
+      card.__kcfsHoverBound = true;
+      card.addEventListener('mouseleave', (ev) => {
+        if (ev?.relatedTarget && card.contains(ev.relatedTarget)) return;
+        const previewHost = document.querySelector('#video-preview');
+        if (previewHost && ev?.relatedTarget && previewHost.contains(ev.relatedTarget)) return;
+        if (!getWatchPageVideoId()) {
+          clearHoverPreviewContext(card);
+        }
+      });
+    }
+  });
+}
+
+function getVideoMetadata() {
+  const hostname = window.location.hostname;
+  const url = window.location.href;
+  const metaTitle = getMetaContent('meta[property="og:title"]') || getMetaContent('meta[name="title"]');
+  const title = metaTitle || getCurrentTitle() || document.title || 'Video';
+  let thumbnail = getMetaContent('meta[property="og:image"]') || getMetaContent('meta[name="twitter:image"]');
+  if (hostname.includes('youtube.com')) {
+    const videoId = getYouTubeVideoId();
+    if (videoId) {
+      thumbnail = `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+    }
+  }
+  return {
+    title: title.trim(),
+    url,
+    thumbnail
+  };
+}
+
+function updateVideoHeader(info) {
+  if (!aiUi) return;
+  aiUi.videoTitle.textContent = info?.title || 'Video';
+  if (info?.url) {
+    aiUi.videoLink.href = info.url;
+    aiUi.videoLink.style.display = 'inline';
+  } else {
+    aiUi.videoLink.style.display = 'none';
+  }
+  if (info?.thumbnail) {
+    aiUi.videoThumb.src = info.thumbnail;
+    aiUi.videoThumbWrap.style.display = 'block';
+  } else {
+    aiUi.videoThumb.removeAttribute('src');
+    aiUi.videoThumbWrap.style.display = 'none';
+  }
+}
+
+function resetAiStateForNewVideo() {
+  aiState.subtitles = null;
+  aiState.videoInfo = null;
+  aiState.lastOutput = '';
+  aiState.noTranscriptNotice = false;
+  aiState.lastAction = null;
+  aiState.lastVideoUrl = window.location.href;
+  if (aiUi) {
+    clearAiChat();
+    setAiTranscriptStatus('No transcript loaded');
+    updateVideoHeader(getVideoMetadata());
+    if (aiUi.panel?.classList.contains('is-open')) {
+      loadAiTranscript(true);
+    }
+  }
+}
+
+async function loadAiTranscript(force = false) {
+  if (!aiUi) return null;
+  if (aiState.isLoadingTranscript) return aiState.subtitles;
+  const currentUrl = window.location.href;
+  if (!force && aiState.subtitles && aiState.lastVideoUrl === currentUrl) {
+    return aiState.subtitles;
+  }
+
+  aiState.isLoadingTranscript = true;
+  setAiStatus('Loading transcript...');
+  const info = getVideoMetadata();
+  const shouldIntro = !aiState.videoInfo || aiState.videoInfo.url !== info.url;
+  aiState.videoInfo = info;
+  aiState.lastVideoUrl = currentUrl;
+  updateVideoHeader(info);
+  if (shouldIntro) {
+    appendVideoIntroMessage(info);
+  }
 
   try {
-    // Convert HTML entities To JSON
-    const JsonData = JSON.parse(decodeHtmlEntities(HtmlData));
-    const courseId = JsonData.courseId || JsonData.course_id;
-    const lectureId = JsonData.initialCurriculumItemId;
-    const preview = JsonData?.serverSideProps?.introductionAsset?.course_preview_path;
-
-    // preview
-    if (preview) {
-      const previewVideoIdMatch = preview.match(/startPreviewId=(\d+)/);
-      const previewVideoId = previewVideoIdMatch ? previewVideoIdMatch[1] : null;
-
-      if (!previewVideoId) return;
-
-    const PreviewData = await getUdemyPreview(courseId, previewVideoId)
-    const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page
-    const titleElementb = currentPreviewBtn?.querySelector('div.ud-heading-sm');
-    const currentTitle = titleElementb?.textContent?.trim();
-
-    const currentVideoData = PreviewData.previews?.find(video => video.title.trim() === currentTitle);
-    if (!currentVideoData) return console.warn("currentVideoData does't exist");
-    const currentVideocaptions = currentVideoData.captions?.find(caption => caption.video_label.includes("English"));
-    const vttUrl = currentVideocaptions?.url || currentVideoData.captions?.[0]?.url
-
-    if (vttUrl) {
-      subtitles = await GetpsVTT(vttUrl);
+    const loaded = (subtitles && subtitles.length) ? subtitles : await loadSubtitlesOnly();
+    if (!loaded || loaded.length === 0) {
+      setAiTranscriptStatus(AI_NO_TRANSCRIPT_TEXT);
+      if (!aiState.noTranscriptNotice) {
+        appendSystemMessage(AI_NO_TRANSCRIPT_TEXT);
+        aiState.noTranscriptNotice = true;
+      }
+      setAiStatus(AI_NO_TRANSCRIPT_TEXT, 'error');
+      aiState.subtitles = null;
+      return null;
     }
+    aiState.subtitles = loaded;
+    setAiTranscriptStatus(`Loaded ${loaded.length} lines`);
+    setAiStatus('Transcript loaded.', 'success');
+    return loaded;
+  } catch (error) {
+    setAiTranscriptStatus(AI_NO_TRANSCRIPT_TEXT);
+    setAiStatus(`Failed to load transcript: ${error.message}`, 'error');
+    return null;
+  } finally {
+    aiState.isLoadingTranscript = false;
+  }
+}
 
+function buildTranscriptText(list, maxChars = 0) {
+  const seen = new Set();
+  let output = '';
+  list.forEach((item) => {
+    const text = normalizeSubtitleText(item?.text);
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    if (maxChars && output.length + text.length + 1 > maxChars) return;
+    output += output ? `\n${text}` : text;
+  });
+  return output;
+}
+
+function selectRelevantLines(list, question, maxChars = 8000) {
+  const normalizedQuestion = normalizeSubtitleText(question).toLowerCase();
+  const tokens = normalizedQuestion
+    .split(/[^a-z0-9\u0600-\u06FF]+/i)
+    .filter((token) => token.length > 2);
+
+  if (tokens.length === 0) {
+    return buildTranscriptText(list, maxChars);
+  }
+
+  const hits = new Set();
+  list.forEach((item, index) => {
+    const text = normalizeSubtitleText(item?.text).toLowerCase();
+    if (!text) return;
+    if (tokens.some((token) => text.includes(token))) {
+      hits.add(index);
+    }
+  });
+
+  if (hits.size === 0) {
+    return buildTranscriptText(list, maxChars);
+  }
+
+  const expanded = new Set();
+  hits.forEach((index) => {
+    for (let i = index - 1; i <= index + 1; i++) {
+      if (i >= 0 && i < list.length) expanded.add(i);
+    }
+  });
+
+  let output = '';
+  Array.from(expanded).sort((a, b) => a - b).forEach((index) => {
+    const item = list[index];
+    const text = normalizeSubtitleText(item?.text);
+    if (!text) return;
+    const line = text;
+    if (maxChars && output.length + line.length + 1 > maxChars) return;
+    output += output ? `\n${line}` : line;
+  });
+  return output;
+}
+
+function chunkTranscript(text, chunkSize = 6000) {
+  const lines = text.split('\n');
+  const chunks = [];
+  let buffer = '';
+  lines.forEach((line) => {
+    if (!line) return;
+    if (buffer.length + line.length + 1 > chunkSize) {
+      if (buffer) chunks.push(buffer);
+      buffer = line;
     } else {
+      buffer += buffer ? `\n${line}` : line;
+    }
+  });
+  if (buffer) chunks.push(buffer);
+  return chunks;
+}
 
-    const vttUrl = await getUdemySubtitles(courseId, lectureId);
-    if (vttUrl) {
-      subtitles = await GetpsVTT(vttUrl);
+function extractContent(data) {
+  if (!data) return '';
+  if (data.choices && data.choices.length > 0) {
+    const choice = data.choices[0];
+    const message = choice.message || choice.delta;
+    if (message?.content) return message.content;
+    if (message?.text) return message.text;
+  }
+  if (data.response) return `${data.response}`;
+  if (data.message?.content) return data.message.content;
+  if (Array.isArray(data.output)) {
+    return data.output
+      .map((item) => item?.content?.[0]?.text || item?.text || '')
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+function parseModelList(data) {
+  if (!data) return [];
+  const extractModelId = (item) => {
+    if (!item) return '';
+    if (typeof item === 'string') return item;
+    // Handle Pollinations format: { name: 'model-id', ... }
+    return item.id || item.name || item.model || '';
+  };
+  // Handle array directly
+  if (Array.isArray(data)) {
+    return data.map(extractModelId).filter(Boolean);
+  }
+  // Handle OpenAI format: { data: [...] }
+  if (Array.isArray(data.data)) {
+    return data.data.map(extractModelId).filter(Boolean);
+  }
+  // Handle common alternatives
+  if (Array.isArray(data.models)) {
+    return data.models.map(extractModelId).filter(Boolean);
+  }
+  if (Array.isArray(data.result)) {
+    return data.result.map(extractModelId).filter(Boolean);
+  }
+  // Handle object with model IDs as keys
+  if (typeof data === 'object' && !Array.isArray(data)) {
+    const keys = Object.keys(data);
+    // If keys look like model IDs, use them
+    if (keys.length > 0 && keys.some(k => k.includes('-') || k.includes('_'))) {
+      return keys;
+    }
+  }
+  return [];
+}
+
+function resolveImageModel(providerId, settingsToUse) {
+  const selected = settingsToUse.imageModel;
+  if (selected && selected !== AI_IMAGE_MODEL_AUTO) return selected;
+  const stored = aiState.imageModelsByProvider[providerId] || [];
+  if (stored.length > 0) return stored[0];
+  if (providerId === 'openai') return DEFAULT_IMAGE_MODEL.openai;
+  if (providerId === 'gemini') return DEFAULT_IMAGE_MODEL.gemini;
+  if (providerId === 'pollinations') return DEFAULT_IMAGE_MODEL.pollinations;
+  return DEFAULT_IMAGE_MODEL.openai;
+}
+
+function resolveGeminiImageGenerationModel(settingsToUse) {
+  const selected = settingsToUse.imageModel;
+  if (selected && selected !== AI_IMAGE_MODEL_AUTO && isImagenModel(selected)) {
+    return selected;
+  }
+  const fallback = resolveImageModel('gemini', settingsToUse);
+  return isImagenModel(fallback) ? fallback : DEFAULT_IMAGE_MODEL.gemini;
+}
+
+function resolveGeminiVisionModel(settingsToUse) {
+  const selected = settingsToUse.imageModel;
+  if (selected && selected !== AI_IMAGE_MODEL_AUTO && !isImagenModel(selected)) {
+    return selected;
+  }
+  return 'gemini-1.5-flash';
+}
+
+function getImageProviderOrder(settingsToUse) {
+  if (settingsToUse.imageProvider && settingsToUse.imageProvider !== 'auto') {
+    return [settingsToUse.imageProvider];
+  }
+  const order = [];
+  if (settingsToUse.apiKey) order.push('openai');
+  if (settingsToUse.geminiKey) order.push('gemini');
+  order.push('pollinations');
+  return order;
+}
+
+function ensureImageKeysForProvider(providerId, settingsToUse) {
+  if (providerId === 'openai' && !settingsToUse.apiKey) {
+    throw new Error('OpenAI API key is required for this action.');
+  }
+  if (providerId === 'gemini' && !settingsToUse.geminiKey) {
+    throw new Error('Gemini API key is required for this action.');
+  }
+}
+
+async function callOpenAiImageGeneration(prompt, settingsToUse) {
+  if (!settingsToUse.apiKey) throw new Error('OpenAI API key is required.');
+  const response = await proxyFetch('https://api.openai.com/v1/images/generations', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${settingsToUse.apiKey}`
+    },
+    body: JSON.stringify({
+      model: resolveImageModel('openai', settingsToUse),
+      prompt,
+      size: '1024x1024',
+      response_format: 'url'
+    })
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`OpenAI image error: ${text}`);
+  }
+  if (!response.ok) {
+    const errorMessage = data?.error?.message || text;
+    throw new Error(`OpenAI image error: ${errorMessage}`);
+  }
+  const url = data?.data?.[0]?.url;
+  if (!url) throw new Error('No image URL returned.');
+  return url;
+}
+
+async function callPollinationsImageGeneration(prompt) {
+  const encoded = encodeURIComponent(prompt || '');
+  return `https://image.pollinations.ai/prompt/${encoded}`;
+}
+
+async function callGeminiImageGeneration(prompt, settingsToUse) {
+  if (!settingsToUse.geminiKey) throw new Error('Gemini API key is required.');
+  const model = resolveGeminiImageGenerationModel(settingsToUse);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateImages?key=${settingsToUse.geminiKey}`;
+  const response = await proxyFetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: { text: prompt },
+      safetySettings: [{ category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_ONLY_HIGH' }]
+    })
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`Gemini image error: ${text}`);
+  }
+  if (!response.ok) {
+    const errorMessage = data?.error?.message || text;
+    throw new Error(`Gemini image error: ${errorMessage}`);
+  }
+  const imageBytes = data?.generatedImages?.[0]?.bytesBase64Encoded;
+  if (!imageBytes) {
+    throw new Error('Gemini did not return an image.');
+  }
+  return `data:image/png;base64,${imageBytes}`;
+}
+
+async function callOpenAiImageAnalysis(question, dataUrl, settingsToUse) {
+  if (!settingsToUse.apiKey) throw new Error('OpenAI API key is required.');
+  const response = await proxyFetch('https://api.openai.com/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${settingsToUse.apiKey}`
+    },
+    body: JSON.stringify({
+      model: resolveProviderModel('openai', settingsToUse),
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: question },
+            { type: 'image_url', image_url: { url: dataUrl } }
+          ]
+        }
+      ]
+    })
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`OpenAI vision error: ${text}`);
+  }
+  if (!response.ok) {
+    const errorMessage = data?.error?.message || text;
+    throw new Error(`OpenAI vision error: ${errorMessage}`);
+  }
+  const content = extractContent(data);
+  if (!content) throw new Error('No response from OpenAI.');
+  return content.trim();
+}
+
+async function callGeminiImageAnalysis(question, dataUrl, settingsToUse) {
+  if (!settingsToUse.geminiKey) throw new Error('Gemini API key is required.');
+  const model = resolveGeminiVisionModel(settingsToUse);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${settingsToUse.geminiKey}`;
+  const base64 = dataUrl.split(',')[1] || '';
+  const mime = dataUrl.startsWith('data:image/png') ? 'image/png' : 'image/jpeg';
+  const response = await proxyFetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: question },
+            { inline_data: { mime_type: mime, data: base64 } }
+          ]
+        }
+      ]
+    })
+  });
+  const text = await response.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`Gemini vision error: ${text}`);
+  }
+  if (!response.ok) {
+    const errorMessage = data?.error?.message || text;
+    throw new Error(`Gemini vision error: ${errorMessage}`);
+  }
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const output = parts.map((part) => part?.text || '').join('\n').trim();
+  if (!output) throw new Error('No response from Gemini.');
+  return output;
+}
+
+function dedupeList(list) {
+  const seen = new Set();
+  const output = [];
+  (list || []).forEach((item) => {
+    if (!item || seen.has(item)) return;
+    seen.add(item);
+    output.push(item);
+  });
+  return output;
+}
+
+async function fetchImageModelsForProvider(providerId, settingsToUse) {
+  if (providerId === AI_IMAGE_PROVIDER_AUTO) {
+    const providerIds = [];
+    if (settingsToUse.apiKey) providerIds.push('openai');
+    if (settingsToUse.geminiKey) providerIds.push('gemini');
+    providerIds.push('pollinations');
+    const results = await Promise.all(providerIds.map((id) => fetchImageModelsForProvider(id, settingsToUse)));
+    providerIds.forEach((id, index) => {
+      aiState.imageModelsByProvider[id] = results[index] || [];
+    });
+    return dedupeList(results.flat());
+  }
+
+  if (providerId === 'openai') {
+    if (!settingsToUse.apiKey) return [];
+    try {
+      const response = await proxyFetch('https://api.openai.com/v1/models', {
+        headers: { Authorization: `Bearer ${settingsToUse.apiKey}` }
+      });
+      if (!response.ok) return [DEFAULT_IMAGE_MODEL.openai];
+      const data = await response.json();
+      const models = parseModelList(data)
+        .filter((model) => /gpt-image|dall-e|image/i.test(model));
+      return dedupeList(models.length ? models : [DEFAULT_IMAGE_MODEL.openai]);
+    } catch {
+      return [DEFAULT_IMAGE_MODEL.openai];
     }
   }
 
-  } catch (e) {
-    console.error("Error ", e);
+  if (providerId === 'gemini') {
+    if (!settingsToUse.geminiKey) return [];
+    try {
+      const response = await proxyFetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${settingsToUse.geminiKey}`);
+      if (!response.ok) {
+        return dedupeList([DEFAULT_IMAGE_MODEL.gemini, 'gemini-1.5-flash']);
+      }
+      const data = await response.json();
+      const models = (data?.models || [])
+        .map((model) => ({
+          id: String(model?.name || '').replace(/^models\//, ''),
+          methods: Array.isArray(model?.supportedGenerationMethods)
+            ? model.supportedGenerationMethods
+            : []
+        }))
+        .filter((entry) => entry.id && (entry.methods.includes('generateImages') || entry.methods.includes('generateContent')))
+        .map((entry) => entry.id);
+      return dedupeList(models.length ? models : [DEFAULT_IMAGE_MODEL.gemini, 'gemini-1.5-flash']);
+    } catch {
+      return dedupeList([DEFAULT_IMAGE_MODEL.gemini, 'gemini-1.5-flash']);
+    }
   }
 
+  if (providerId === 'pollinations') {
+    return [DEFAULT_IMAGE_MODEL.pollinations];
   }
 
-  if (subtitles && subtitles.length > 0) {
-    startTranslation(subtitles);
-    // console.log(subtitles)
+  return [];
+}
+
+
+
+async function fetchModelsForProvider(providerId, settingsToUse) {
+  if (providerId === AI_PROVIDER_AUTO) {
+    const providerIds = ['pollinations', 'g4f'];
+    if (settingsToUse.apiKey) providerIds.push('openai');
+    if (settingsToUse.baseUrl) providerIds.push('custom');
+    const results = await Promise.allSettled(providerIds.map((id) => fetchModelsForProvider(id, settingsToUse)));
+    providerIds.forEach((id, index) => {
+      aiState.modelsByProvider[id] = results[index].status === 'fulfilled' ? results[index].value || [] : [];
+    });
+    return dedupeList(results.filter(r => r.status === 'fulfilled').flatMap(r => r.value || []));
+  }
+
+  const endpoint = resolveModelsEndpoint(providerId, settingsToUse);
+  if (!endpoint) return getDefaultModels(providerId);
+  const headers = {};
+  if (settingsToUse.apiKey && (providerId === 'openai' || providerId === 'custom')) {
+    headers.Authorization = `Bearer ${settingsToUse.apiKey}`;
+  }
+  try {
+    const response = await proxyFetch(endpoint, { headers });
+    if (!response.ok) {
+      console.warn(`[AI] Failed to fetch models for ${providerId}: HTTP ${response.status}`);
+      return getDefaultModels(providerId);
+    }
+    const data = await response.json();
+    const models = parseModelList(data);
+    // console.log(`[AI] Fetched ${models.length} models for ${providerId}`);
+    return models;
+  } catch (error) {
+    console.warn(`[AI] Error fetching models for ${providerId}:`, error.message);
+    return getDefaultModels(providerId);
+  }
+}
+
+// Default models for each provider when API fails
+function getDefaultModels(providerId) {
+  // Pollinations available models (verified from /models endpoint)
+  const pollinationsModels = [
+    'openai', 'openai-fast', 'openai-large', 'qwen-coder', 'mistral',
+    'openai-audio', 'gemini', 'gemini-fast', 'deepseek', 'grok',
+    'gemini-search', 'chickytutor', 'midijourney', 'claude-fast',
+    'claude', 'perplexity-fast', 'perplexity-reasoning', 'kimi',
+    'gemini-legacy', 'nova-fast', 'glm', 'minimax', 'nomnom'
+  ];
+  const defaults = {
+    pollinations: pollinationsModels,
+    g4f: ['auto'],  // G4F.space uses 'auto' for automatic model selection
+    'g4f-dev': ['auto'],  // G4F.dev uses 'auto' for automatic model selection
+    openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo', 'gpt-3.5-turbo'],
+    custom: ['gpt-4o-mini', 'gpt-4o']
+  };
+  return defaults[providerId] || ['gpt-4o-mini'];
+}
+
+function getModelCandidates(providerId, settingsToUse) {
+  const provider = getProviderById(providerId);
+  const storedModels = aiState.modelsByProvider[providerId] || [];
+  const candidates = [];
+  const defaultModel = provider?.defaultModel || 'gpt-4o-mini';
+  if (defaultModel) candidates.push(defaultModel);
+  storedModels.forEach((model) => {
+    if (model && !candidates.includes(model)) candidates.push(model);
+  });
+  return candidates;
+}
+
+async function callAiProvider(providerId, payload, settingsToUse, modelId) {
+  const endpoint = resolveProviderEndpoint(providerId, settingsToUse);
+  if (!endpoint) {
+    throw new Error('Provider endpoint is not configured.');
+  }
+  const headers = { 'Content-Type': 'application/json' };
+  if (settingsToUse.apiKey && (providerId === 'openai' || providerId === 'custom')) {
+    headers.Authorization = `Bearer ${settingsToUse.apiKey}`;
+  }
+  // Pollinations requires Authorization header even without key
+  if (providerId === 'pollinations') {
+    headers.Authorization = 'Bearer pollinations-free';
+  }
+  const body = {
+    model: modelId || resolveProviderModel(providerId, settingsToUse),
+    temperature: 0.2,
+    ...payload
+  };
+
+  // console.log(`[AI] Calling ${providerId} with model: ${body.model}`, 'Endpoint:', endpoint);
+
+  // Try proxyFetch first (for browser extension with background script)
+  // Fall back to direct fetch (for Android/Flutter or if proxy fails)
+  let response;
+  let text;
+  try {
+    // Check if chrome.runtime is available
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      // console.log('[AI] Trying proxyFetch...');
+      response = await proxyFetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body)
+      });
+      text = await response.text();
+      // console.log('[AI] Proxy response status:', response.status, 'ok:', response.ok, 'text length:', text.length);
+    } else {
+      throw new Error('Chrome runtime not available');
+    }
+  } catch (proxyError) {
+    // Fallback to direct fetch (for Android/Flutter environments)
+    console.warn('[AI] Proxy fetch failed, trying direct fetch:', proxyError.message);
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body)
+    });
+    text = await response.text();
+    // console.log('[AI] Direct response status:', response.status, 'ok:', response.ok, 'text length:', text.length);
+  }
+
+  // console.log('[AI] Response text preview:', text.substring(0, 200));
+
+  let data = null;
+  try {
+    data = JSON.parse(text);
+    // console.log('[AI] Parsed JSON. Choices:', data?.choices?.length, 'Model:', data?.model);
+  } catch (parseError) {
+    console.error('[AI] JSON parse error:', parseError.message);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${text}`);
+    }
+    throw new Error('Unexpected response from provider.');
+  }
+
+  if (!response.ok) {
+    const errorMessage = data?.error?.message || text;
+    console.error('[AI] Response not OK:', response.status, errorMessage);
+    throw new Error(`HTTP ${response.status}: ${errorMessage}`);
+  }
+
+  const content = extractContent(data);
+  // console.log('[AI] Extracted content length:', content?.length);
+
+  if (!content) {
+    console.error('[AI] No content extracted. Data keys:', Object.keys(data));
+    throw new Error('No content returned from provider.');
+  }
+  return content.trim();
+}
+
+async function callProviderWithModels(providerId, payload, settingsToUse, modelCandidates, modelLocked) {
+  // console.log(`[AI] Trying provider ${providerId} with models:`, modelCandidates);
+  let lastError = null;
+  for (const modelId of modelCandidates) {
+    // console.log(`[AI] Trying model: ${modelId}`);
+    try {
+      const result = await callAiProvider(providerId, payload, settingsToUse, modelId);
+      // console.log(`[AI] Model ${modelId} succeeded!`);
+      return result;
+    } catch (error) {
+      lastError = error;
+      console.warn(`[AI] Model ${modelId} failed:`, error.message);
+      const msg = error.message?.toLowerCase() || '';
+      // If model is not allowed on this provider, try next model regardless of modelLocked
+      if (msg.includes('not allowed') || msg.includes('not found') || msg.includes('not available') || msg.includes('invalid model')) {
+        console.warn(`[AI] Model "${modelId}" not allowed on ${providerId}, trying next...`);
+        continue;
+      }
+      // For other errors, respect modelLocked setting
+      if (modelLocked) {
+        // console.log('[AI] modelLocked is true, stopping model loop');
+        break;
+      }
+    }
+  }
+  console.error(`[AI] All models failed for provider: ${providerId}`);
+  throw lastError || new Error('All models failed for provider: ' + providerId);
+}
+
+async function callAiWithFallback(payload, settingsToUse) {
+  const providerId = settingsToUse.provider;
+  const modelLocked = settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO;
+
+  // console.log(`[AI] callAiWithFallback called. Provider: ${providerId}, modelLocked: ${modelLocked}, selected model: ${settingsToUse.model}`);
+
+  if (providerId !== AI_PROVIDER_AUTO) {
+    // console.log(`[AI] Using specific provider: ${providerId}`);
+    const modelCandidates = modelLocked ? [settingsToUse.model] : getModelCandidates(providerId, settingsToUse);
+    // console.log(`[AI] Model candidates for ${providerId}:`, modelCandidates);
+    try {
+      return await callProviderWithModels(providerId, payload, settingsToUse, modelCandidates, modelLocked);
+    } catch (error) {
+      // If model not allowed and user selected specific model, try other models from this provider
+      const msg = error.message?.toLowerCase() || '';
+      if (modelLocked && (msg.includes('not allowed') || msg.includes('not found') || msg.includes('not available'))) {
+        console.warn(`[AI] Selected model not allowed on ${providerId}, trying other models...`);
+        const allModels = getModelCandidates(providerId, settingsToUse);
+        return await callProviderWithModels(providerId, payload, settingsToUse, allModels, false);
+      }
+      throw error;
+    }
+  }
+
+  const order = [];
+  if (settingsToUse.baseUrl) order.push('custom');
+  if (settingsToUse.apiKey) order.push('openai');
+  order.push('pollinations', 'g4f', 'g4f-dev');
+
+  // console.log(`[AI] Auto mode. Trying providers in order:`, order);
+
+  const errors = [];
+  for (const candidate of order) {
+    // console.log(`[AI] Trying provider: ${candidate}`);
+    try {
+      const modelCandidates = modelLocked ? [settingsToUse.model] : getModelCandidates(candidate, settingsToUse);
+      // console.log(`[AI] Model candidates for ${candidate}:`, modelCandidates);
+      return await callProviderWithModels(candidate, payload, settingsToUse, modelCandidates, modelLocked);
+    } catch (error) {
+      console.warn(`[AI] ${candidate} failed:`, error.message);
+      errors.push(`${candidate}: ${error.message}`);
+    }
+  }
+  throw new Error('All providers failed. Errors: ' + errors.join('; '));
+}
+
+function handleAiError(error, settingsToUse, contextLabel) {
+  const t = getAiUiLang();
+  const messages = {
+    'Chat': t.chatFailed,
+    'Summary': t.summarizeFailed,
+    'Improve': t.improveFailed,
+    'Words': t.wordsFailed || 'Words failed'
+  };
+  const message = `${messages[contextLabel] || contextLabel}: ${error.message}`;
+  setAiStatus(message, 'error');
+  if (settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO) {
+    appendSystemMessage(t.useAutoModel, {
+      label: t.useAuto,
+      onClick: () => setModelToAuto()
+    });
+  }
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result || '');
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+async function runAiImageGenerate() {
+  if (!aiUi) return;
+  const prompt = aiUi.input.value.trim();
+  if (!prompt) {
+    setAiStatus('Enter a prompt to generate an image.', 'error');
+    return;
+  }
+  aiUi.input.value = '';
+  appendChatMessage('user', prompt);
+  setAiBusy(true);
+  setAiStatus('Generating image...');
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    const providerOrder = getImageProviderOrder(settingsToUse);
+    let lastError = null;
+    for (const providerId of providerOrder) {
+      try {
+        ensureImageKeysForProvider(providerId, settingsToUse);
+        if (providerId === 'openai') {
+          const url = await callOpenAiImageGeneration(prompt, settingsToUse);
+          appendImageMessage('assistant', url, 'Generated image');
+          setAiStatus('Image ready.', 'success');
+          return;
+        }
+        if (providerId === 'gemini') {
+          const url = await callGeminiImageGeneration(prompt, settingsToUse);
+          appendImageMessage('assistant', url, 'Generated image');
+          setAiStatus('Image ready.', 'success');
+          return;
+        }
+        if (providerId === 'pollinations') {
+          const url = await callPollinationsImageGeneration(prompt);
+          appendImageMessage('assistant', url, 'Generated image');
+          setAiStatus('Image ready.', 'success');
+          return;
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('No image provider available.');
+  } catch (error) {
+    setAiStatus(`Image generation failed: ${error.message}`, 'error');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+async function runAiImageAnalyze(file) {
+  if (!aiUi || !file) return;
+  const question = aiUi.input.value.trim() || 'Describe this image.';
+  aiUi.input.value = '';
+  appendChatMessage('user', question);
+  setAiBusy(true);
+  setAiStatus('Analyzing image...');
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    const dataUrl = await fileToDataUrl(file);
+    const providerOrder = getImageProviderOrder(settingsToUse).filter((id) => id !== 'pollinations');
+    let lastError = null;
+    for (const providerId of providerOrder) {
+      try {
+        ensureImageKeysForProvider(providerId, settingsToUse);
+        if (providerId === 'openai') {
+          const result = await callOpenAiImageAnalysis(question, dataUrl, settingsToUse);
+          appendChatMessage('assistant', result);
+          setAiStatus('Image analyzed.', 'success');
+          return;
+        }
+        if (providerId === 'gemini') {
+          const result = await callGeminiImageAnalysis(question, dataUrl, settingsToUse);
+          appendChatMessage('assistant', result);
+          setAiStatus('Image analyzed.', 'success');
+          return;
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError || new Error('No vision provider available. Add OpenAI or Gemini key.');
+  } catch (error) {
+    setAiStatus(`Image analysis failed: ${error.message}`, 'error');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+async function runAiSummary() {
+  setAiBusy(true);
+  setAiStatus('Summarizing...');
+  const typing = appendTypingMessage();
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    const list = aiState.subtitles || await loadAiTranscript();
+    if (!list) {
+      if (typing) typing.remove();
+      return;
+    }
+    const transcript = buildTranscriptText(list);
+    const chunks = chunkTranscript(transcript);
+    const languageName = resolveOutputLanguageLabel(settingsToUse);
+
+    if (chunks.length === 1) {
+      const result = await callAiWithFallback({
+        messages: [
+          { role: 'system', content: `Summarize clearly. Respond in ${languageName}.` },
+          { role: 'user', content: `Title: ${aiState.videoInfo?.title || 'Unknown'}\n\nTranscript:\n${chunks[0]}` }
+        ]
+      }, settingsToUse);
+      if (typing) typing.remove();
+      appendChatMessage('assistant', result);
+      setAiOutput(result);
+      setAiStatus('Summary ready.', 'success');
+      return;
+    }
+
+    const partials = [];
+    for (const chunk of chunks) {
+      const part = await callAiWithFallback({
+        messages: [
+          { role: 'system', content: `Summarize this section in ${languageName}.` },
+          { role: 'user', content: chunk }
+        ]
+      }, settingsToUse);
+      partials.push(part);
+    }
+
+    const finalSummary = await callAiWithFallback({
+      messages: [
+        { role: 'system', content: `Combine the summaries into one response in ${languageName}.` },
+        { role: 'user', content: partials.join('\n') }
+      ]
+    }, settingsToUse);
+    if (typing) typing.remove();
+    appendChatMessage('assistant', finalSummary);
+    setAiOutput(finalSummary);
+    setAiStatus('Summary ready.', 'success');
+  } catch (error) {
+    if (typing) typing.remove();
+    handleAiError(error, readAiSettingsFromUi(), 'Summary');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+async function runAiChat() {
+  if (!aiUi) return;
+  const question = aiUi.input.value.trim();
+  if (!question) {
+    setAiStatus('Please enter a question.', 'error');
+    return;
+  }
+  aiUi.input.value = '';
+  appendChatMessage('user', question);
+  setAiBusy(true);
+  setAiStatus('Sending...');
+  const typing = appendTypingMessage();
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    const languageName = resolveOutputLanguageLabel(settingsToUse);
+    const messages = [
+      { role: 'system', content: `Answer using only the transcript context. Respond in ${languageName}.` }
+    ];
+
+    if (settingsToUse.contextMode === 'current') {
+      if (!subtitles || subtitles.length === 0) {
+        const list = aiState.subtitles || await loadAiTranscript();
+        if (!list) {
+          if (typing) typing.remove();
+          return;
+        }
+      }
+      const context = getCurrentSubtitleContext();
+      const contextText = [context?.previous?.text, context?.current?.text, context?.next?.text]
+        .filter(Boolean)
+        .map((line) => normalizeSubtitleText(line))
+        .join('\n');
+      if (!contextText) {
+        setAiStatus('No current subtitle found. Play the video first.', 'error');
+        if (typing) typing.remove();
+        return;
+      }
+      messages.push({
+        role: 'user', content: `Context:
+${contextText}
+
+Question: ${question}`
+      });
+    } else {
+      const list = aiState.subtitles || await loadAiTranscript();
+      if (!list) {
+        if (typing) typing.remove();
+        return;
+      }
+      const transcriptText = buildTranscriptText(list);
+      if (!transcriptText) {
+        setAiStatus('No transcript text found.', 'error');
+        if (typing) typing.remove();
+        return;
+      }
+      const chunks = chunkTranscript(transcriptText, 6000);
+      if (chunks.length > 1) {
+        setAiStatus(`Sending ${chunks.length} transcript parts...`);
+      }
+      chunks.forEach((chunk, index) => {
+        messages.push({
+          role: 'user', content: `Transcript part ${index + 1}/${chunks.length}:
+${chunk}`
+        });
+      });
+      messages.push({ role: 'user', content: `Question: ${question}` });
+    }
+
+    const response = await callAiWithFallback({ messages }, settingsToUse);
+    if (typing) typing.remove();
+    appendChatMessage('assistant', response);
+    setAiOutput(response);
+    setAiStatus('Answer ready.', 'success');
+  } catch (error) {
+    if (typing) typing.remove();
+    handleAiError(error, readAiSettingsFromUi(), 'Chat');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+async function runAiImprove() {
+  setAiBusy(true);
+  setAiStatus('Improving translation...');
+  const typing = appendTypingMessage();
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    if (!subtitles || subtitles.length === 0) {
+      const list = aiState.subtitles || await loadAiTranscript();
+      if (!list) {
+        if (typing) typing.remove();
+        return;
+      }
+    }
+    const context = getCurrentSubtitleContext();
+    if (!context?.current?.text) {
+      setAiStatus('No current subtitle found. Play the video first.', 'error');
+      if (typing) typing.remove();
+      return;
+    }
+    const languageName = resolveOutputLanguageLabel(settingsToUse);
+    const response = await callAiWithFallback({
+      messages: [
+        { role: 'system', content: `Improve the translation. Output only the improved translation in ${languageName}.` },
+        { role: 'user', content: `Previous: ${normalizeSubtitleText(context?.previous?.text) || 'N/A'}\nCurrent: ${normalizeSubtitleText(context.current.text)}\nNext: ${normalizeSubtitleText(context?.next?.text) || 'N/A'}` }
+      ]
+    }, settingsToUse);
+    if (typing) typing.remove();
+    appendChatMessage('assistant', response);
+    setAiOutput(response);
+    setAiStatus('Translation improved.', 'success');
+  } catch (error) {
+    if (typing) typing.remove();
+    handleAiError(error, readAiSettingsFromUi(), 'Improve');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+async function runAiWords() {
+  setAiBusy(true);
+  setAiStatus('Collecting words...');
+  const typing = appendTypingMessage();
+  try {
+    const settingsToUse = readAiSettingsFromUi();
+    const list = aiState.subtitles || await loadAiTranscript();
+    if (!list) {
+      if (typing) typing.remove();
+      return;
+    }
+    const transcript = buildTranscriptText(list, 9000);
+    const languageName = resolveOutputLanguageLabel(settingsToUse);
+    const response = await callAiWithFallback({
+      messages: [
+        { role: 'system', content: `Extract useful vocabulary. Respond in ${languageName}.` },
+        { role: 'user', content: `Transcript:\n${transcript}\n\nReturn 8-12 useful words or phrases with meanings and a short example.` }
+      ]
+    }, settingsToUse);
+    if (typing) typing.remove();
+    appendChatMessage('assistant', response);
+    setAiOutput(response);
+    setAiStatus('Suggestions ready.', 'success');
+  } catch (error) {
+    if (typing) typing.remove();
+    handleAiError(error, readAiSettingsFromUi(), 'Words');
+  } finally {
+    setAiBusy(false);
+  }
+}
+
+function initAiPanel() {
+  const start = () => {
+    loadAiSettings().then((settingsToLoad) => {
+      setAiEnabledState(settingsToLoad.enabled);
+      if (aiUi) {
+        applyAiSettingsToUi(settingsToLoad);
+      }
+    });
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
   } else {
-    console.warn("subtitles does't exist");
+    start();
   }
 }
 
@@ -1060,33 +6254,169 @@ let lastTitle = getCurrentTitle();
 
 let currentPath = window.location.pathname;
 let currentHerf = window.location.href; // YouTube has Same pathname /watch for his all videos so by using href wich it is the url we can reload the main fun when the user or the player changes the vid...
+function resetStateForNewNavigation() {
+  clearTranslationState();
+  resetPersistentTranslationCache();
+  subtitleFetchRequestId++;
+  clearHoverPreviewContext();
+  subtitles = null;
+  subtitlesAreTranslated = false;
+  timedtextState = { url: '', rawUrl: '', videoId: '', ts: 0, cachedText: null };
+}
+
+function handleLocationChange() {
+  if (window.location.pathname === currentPath && window.location.href === currentHerf) return false;
+  currentPath = window.location.pathname;
+  currentHerf = window.location.href;
+  resetStateForNewNavigation();
+  setNativeYouTubeCaptionsHidden(!!settings.translationEnabled);
+  main();
+  resetAiStateForNewVideo();
+  return true;
+}
+
 // Thank You Stackoverflow https://stackoverflow.com/questions/56889759/how-javascript-engine-detects-dom-changes
 const observer = new MutationObserver((doc) => {
-  if (window.location.pathname !== currentPath || window.location.href != currentHerf) {
-    currentPath = window.location.pathname;
-    currentHerf = window.location.href;
-
-     main();
+  refreshAiAvailability();
+  if (handleLocationChange()) {
+    return;
   } else if (window.location.hostname.includes('udemy.com')) {
-    // console.log(doc)
-        for (const mutation of doc) {
-    if (mutation.addedNodes.length > 0) {
-      const newTitle = getCurrentTitle();
-      if (newTitle && newTitle !== lastTitle) {
-        lastTitle = newTitle;
-        console.log("Title changed ", newTitle);
-        main();
-        break;
+    // // console.log(doc)
+    for (const mutation of doc) {
+      if (mutation.addedNodes.length > 0) {
+        const newTitle = getCurrentTitle();
+        if (newTitle && newTitle !== lastTitle) {
+          lastTitle = newTitle;
+          // console.log("Title changed ", newTitle);
+          main();
+          resetAiStateForNewVideo();
+          break;
+        }
       }
     }
+  } else {
+    const hostname = window.location.hostname;
+    if (!hostname.includes('youtube.com')) {
+      const currentVideoSrc = getCurrentVideoSrc();
+      if (currentVideoSrc && currentVideoSrc !== lastVideoSrc) {
+        lastVideoSrc = currentVideoSrc;
+        main();
+        resetAiStateForNewVideo();
+      }
     }
   }
 });
 
-  
+// Special monitoring of video changes on YouTube (SPA navigation)
+if (window.location.hostname.includes('youtube.com')) {
+  window.addEventListener('yt-navigate-finish', () => {
+    handleLocationChange();
+  });
+  window.addEventListener('popstate', () => {
+    setTimeout(() => handleLocationChange(), 0);
+  });
+
+  // Monitoring page title changes (YouTube changes the title when the video changes)
+  let lastPageTitle = document.title;
+  const titleObserver = new MutationObserver(() => {
+    if (document.title !== lastPageTitle) {
+      lastPageTitle = document.title;
+      handleLocationChange();
+    }
+  });
+
+  // Monitoring the title element
+  const titleElement = document.querySelector('title');
+  if (titleElement) {
+    titleObserver.observe(titleElement, { childList: true });
+  }
+}
+
+// Separate monitoring to hide the original translation on YouTube
+let captionObserver = null;
+function observeYouTubeCaptions() {
+  if (!window.location.hostname.includes('youtube.com')) return;
+  if (captionObserver) return;
+
+  let container = document.querySelector('.ytp-caption-window-container');
+  if (!container) {
+    // Wait until the item becomes available
+    const checkContainer = setInterval(() => {
+      container = document.querySelector('.ytp-caption-window-container');
+      if (container) {
+        clearInterval(checkContainer);
+        startCaptionObserver(container);
+      }
+    }, 500);
+    // timeout after 10 seconds
+    setTimeout(() => clearInterval(checkContainer), 10000);
+    return;
+  }
+  startCaptionObserver(container);
+}
+
+function startCaptionObserver(container) {
+  if (captionObserver) return;
+
+  // console.log('[KCFS] Starting caption observer on container');
+  captionObserver = new MutationObserver((mutations) => {
+    if (!settings.translationEnabled) return;
+
+    for (const mutation of mutations) {
+      if (mutation.addedNodes.length > 0) {
+        for (const node of mutation.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE &&
+            node.classList &&
+            (node.classList.contains('ytp-caption-window') || node.classList.contains('caption-window')) &&
+            node.id !== 'ckb-subtitle') {
+            //Hide the original translation using inline styles
+            node.style.setProperty('display', 'none', 'important');
+            node.style.setProperty('visibility', 'hidden', 'important');
+            node.style.setProperty('opacity', '0', 'important');
+            if (window.__kcfsDebugSubtitle) {
+              // console.log('[KCFS] Hiding native caption window');
+            }
+          }
+        }
+      }
+    }
+  });
+
+  captionObserver.observe(container, { childList: true, subtree: false });
+}
+
+
+// force YouTube to request subtitles (by clicking the CC button)
+function reloadSubtitles() {
+  // console.log('[KCFS] Reloading subtitles...');
+  // We are waiting longer to allow YouTube to generate POT tokens.
+  setTimeout(() => {
+    const ccButton = document.querySelector('.ytp-subtitles-button');
+    if (ccButton) {
+      const isPressed = ccButton.getAttribute('aria-pressed') === 'true';
+      // console.log('[KCFS] CC button found, current state:', isPressed);
+
+      // If the button is active, we reactivate it
+      if (isPressed) {
+        ccButton.click(); // Stop
+        setTimeout(() => ccButton.click(), 800); // Running (We wait longer for the POT)
+      } else {
+        // If it's not enabled, we enable it
+        ccButton.click();
+      }
+
+      // console.log('[KCFS] CC button clicked to reload subtitles');
+    } else {
+      // console.log('[KCFS] CC button not found');
+    }
+  }, 2500);
+}
+
 const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page
 const heading = currentPreviewBtn?.querySelector('div.ud-heading-sm') || document.body;
 
-observer.observe(heading, { childList: true, subtree: true});
+observer.observe(heading, { childList: true, subtree: true });
 
+// Listen to reloadSubtitles messages from popup
+initAiPanel();
 Run();
