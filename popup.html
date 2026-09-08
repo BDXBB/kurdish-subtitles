@@ -257,9 +257,10 @@
     </div>
   </div>
 
-  <div class="premium-box" id="premium-box">
+  <div class="premium-banner" id="platform-banner" hidden></div>
+
+  <div class="premium-box" id="premium-box" hidden>
     <h5 data-i18n="premium-title">Premium</h5>
-    <div class="premium-banner" id="platform-banner" hidden></div>
     <p class="premium-status" id="license-status">Checking license…</p>
     <p class="premium-note" id="premium-note">Captions and AI stay available without a subscription.</p>
     <div class="premium-actions">
@@ -282,7 +283,7 @@
     <p class="premium-error" id="premium-error"></p>
   </div>
 
-  <!-- Connect popup html with content.js Feature Control -->
+  <script src="src/platform/config.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Kurdish Subtitles",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "Translate video subtitles into Central Kurdish (Sorani) and more languages",
   "homepage_url": "https://github.com/BDXBB/kurdish-subtitles",
   "permissions": [

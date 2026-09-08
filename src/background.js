@@ -139,6 +139,21 @@ function publicError(result, fallback) {
   return result.json?.error || fallback;
 }
 
+function premiumDisabledResponse() {
+  return {
+    success: false,
+    error: 'Premium is currently unavailable',
+    error_code: 'premium_disabled',
+  };
+}
+
+function requirePremiumEnabled() {
+  if (KurdishPlatform.PREMIUM_ENABLED) {
+    return null;
+  }
+  return premiumDisabledResponse();
+}
+
 function isPrivilegedSender(sender) {
   return !sender || !sender.tab;
 }
@@ -472,6 +487,8 @@ async function handleLicense(_message, sender) {
 }
 
 async function handleLicenseRecover(message) {
+  const blocked = requirePremiumEnabled();
+  if (blocked) return blocked;
   const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/license/recover', {
     recovery_code: message.recovery_code,
   });
@@ -503,6 +520,8 @@ async function handleLicenseSeats() {
 }
 
 async function handleLicenseRevoke(message) {
+  const blocked = requirePremiumEnabled();
+  if (blocked) return blocked;
   const result = await KurdishPlatform.apiRequestWithRetry(
     'POST',
     '/api/v1/license/seats/' + encodeURIComponent(message.installation_id) + '/revoke',
@@ -519,6 +538,8 @@ async function handleLicenseRevoke(message) {
 }
 
 async function handleBillingCreate(message) {
+  const blocked = requirePremiumEnabled();
+  if (blocked) return blocked;
   const productCode = message.product_code || 'premium_monthly';
   const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/billing/orders', {
     product_code: productCode,
@@ -543,6 +564,8 @@ async function handleBillingCreate(message) {
 }
 
 async function handleBillingVerify(message) {
+  const blocked = requirePremiumEnabled();
+  if (blocked) return blocked;
   const keys = KurdishPlatform.storageKeys;
   const stored = await KurdishPlatform.storageGet([keys.pendingOrderId]);
   const orderId = message.order_id || stored[keys.pendingOrderId];

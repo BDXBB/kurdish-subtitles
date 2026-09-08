@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const VERSION = '2.3.0';
+const VERSION = '2.3.1';
 
 const INCLUDE = [
   'manifest.json',
@@ -103,7 +103,9 @@ function sha256File(filePath) {
 function writeChecksums() {
   const packagesDir = path.join(ROOT, 'release', 'packages');
   ensureDir(packagesDir);
-  const files = fs.readdirSync(packagesDir).filter((f) => f.endsWith('.zip')).sort();
+  const files = fs.readdirSync(packagesDir)
+    .filter((f) => f.endsWith('.zip') && f.includes(`-v${VERSION}.zip`))
+    .sort();
   const lines = files.map((f) => {
     const full = path.join(packagesDir, f);
     return `${sha256File(full)}  ${f}`;

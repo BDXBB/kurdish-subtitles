@@ -4,6 +4,7 @@
   Platform.CLIENT = 'extension';
   Platform.DEFAULT_API_BASE = 'https://kurdishsub.bdxhq.com';
   Platform.STORAGE_SCHEMA_VERSION = 1;
+  Platform.PREMIUM_ENABLED = false;
 
   Platform.storageKeys = {
     apiBase: 'API_BASE_URL',

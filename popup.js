@@ -226,7 +226,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   initPremiumUi();
+  refreshPlatformBanner();
 });
+
+function isPremiumEnabled() {
+  return !!(globalThis.KurdishPlatform && KurdishPlatform.PREMIUM_ENABLED);
+}
 
 function sendBackground(type, extra) {
   return new Promise((resolve) => {
@@ -240,7 +245,36 @@ function sendBackground(type, extra) {
   });
 }
 
+async function refreshPlatformBanner() {
+  const bannerEl = document.getElementById('platform-banner');
+  if (!bannerEl) return;
+  const status = await sendBackground('API_PLATFORM_STATUS');
+  if (status.maintenance_mode) {
+    bannerEl.hidden = false;
+    bannerEl.textContent = 'The service is in maintenance mode.';
+  } else if (status.force_update) {
+    bannerEl.hidden = false;
+    bannerEl.textContent = 'A required update is available. Please update the extension.';
+  } else {
+    bannerEl.hidden = true;
+    bannerEl.textContent = '';
+  }
+}
+
 function initPremiumUi() {
+  const premiumBox = document.getElementById('premium-box');
+  if (!isPremiumEnabled()) {
+    if (premiumBox) {
+      premiumBox.hidden = true;
+      premiumBox.setAttribute('aria-hidden', 'true');
+    }
+    return;
+  }
+  if (premiumBox) {
+    premiumBox.hidden = false;
+    premiumBox.removeAttribute('aria-hidden');
+  }
+
   const statusEl = document.getElementById('license-status');
   const bannerEl = document.getElementById('platform-banner');
   const errorEl = document.getElementById('premium-error');
