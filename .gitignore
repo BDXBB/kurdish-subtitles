@@ -1,0 +1,12 @@
+﻿autogen/
+.cache/
+build/
+.coding/
+*.tar.gz
+node_modules/
+dist/
+release/
+.DS_Store
+.env
+.env.*
+*.log

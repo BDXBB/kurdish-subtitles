@@ -1,97 +1,100 @@
-{
-  "manifest_version": 3,
-  "name": "Kurdish Subtitles",
-  "version": "2.1.0",
-  "description": "A browser extension translates video subtitles from other languges into Kurdish and more",
-  "homepage_url": "https://github.com/BDXBB/kurdish-subtitles",
-  "permissions": [
-    "tabs",
-    "activeTab",
-    "scripting",
-    "storage",
-    "notifications",
-    "declarativeNetRequest"
-  ],
-  "icons": {
-    "128": "src/icons/128.png"
-  },
-  "host_permissions": [
-    "https://*.youtube.com/*",
-    "https://youtube.com/*",
-    "https://m.youtube.com/*",
-    "https://www.youtube.com/*",
-    "https://*.frontendmasters.com/*",
-    "https://frontendmasters.com/*",
-    "https://api.frontendmasters.com/*",
-    "https://captions.frontendmasters.com/*",
-    "https://*.udemy.com/*",
-    "https://udemy.com/*",
-    "https://translate.googleapis.com/*",
-    "https://translation.googleapis.com/*",
-    "https://g4f.dev/*",
-    "https://image.pollinations.ai/*",
-    "https://text.pollinations.ai/*",
-    "https://g4f.space/*",
-    "https://api.openai.com/*",
-    "https://generativelanguage.googleapis.com/*"
-  ],
-  "background": {
-    "service_worker": "src/background.js"
-  },
-  "content_scripts": [
-    {
-      "matches": [
-        "https://*.youtube.com/*",
-        "https://youtube.com/*",
-        "https://m.youtube.com/*",
-        "https://www.youtube.com/*",
-        "https://*.frontendmasters.com/*",
-        "https://frontendmasters.com/*",
-        "https://*.udemy.com/*",
-        "https://udemy.com/*",
-        "https://www.udemy.com/*"
-      ],
-      "js": [
-        "src/caption/yt_caption_fe.js",
-        "src/caption/yt_caption_od.js",
-        "src/content.js"
-      ]
-    },
-    {
-      "matches": [
-        "https://*.youtube.com/*",
-        "https://youtube.com/*",
-        "https://m.youtube.com/*",
-        "https://www.youtube.com/*"
-      ],
-      "js": [
-        "src/caption/yt_timedtext.js"
-      ],
-      "run_at": "document_start",
-      "world": "MAIN"
-    }
-  ],
-  "action": {
-    "default_popup": "popup.html"
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "src/injector.js",
-        "src/caption/yt_caption.js",
-        "src/caption/yt_timedtext.js"
-      ],
-      "matches": [
-        "https://*.frontendmasters.com/*",
-        "https://frontendmasters.com/*",
-        "https://*.youtube.com/*",
-        "https://youtube.com/*",
-        "https://m.youtube.com/*",
-        "https://www.youtube.com/*",
-        "https://*.udemy.com/*",
-        "https://udemy.com/*",
-        "https://www.udemy.com/*"
-      ]
-    }
-  ]
-}
+{
+  "manifest_version": 3,
+  "name": "Kurdish Subtitles",
+  "version": "2.3.0",
+  "description": "Translate video subtitles into Central Kurdish (Sorani) and more languages",
+  "homepage_url": "https://github.com/BDXBB/kurdish-subtitles",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "scripting",
+    "storage",
+    "notifications"
+  ],
+  "icons": {
+    "128": "src/icons/128.png"
+  },
+  "host_permissions": [
+    "https://kurdishsub.bdxhq.com/*",
+    "https://*.youtube.com/*",
+    "https://youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://www.youtube.com/*",
+    "https://*.frontendmasters.com/*",
+    "https://frontendmasters.com/*",
+    "https://api.frontendmasters.com/*",
+    "https://captions.frontendmasters.com/*",
+    "https://*.udemy.com/*",
+    "https://udemy.com/*",
+    "https://www.udemy.com/*",
+    "https://translate.googleapis.com/*",
+    "https://translation.googleapis.com/*",
+    "https://g4f.dev/*",
+    "https://image.pollinations.ai/*",
+    "https://text.pollinations.ai/*",
+    "https://g4f.space/*",
+    "https://api.openai.com/*",
+    "https://generativelanguage.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.youtube.com/*",
+        "https://*.frontendmasters.com/*",
+        "https://frontendmasters.com/*",
+        "https://*.udemy.com/*",
+        "https://udemy.com/*",
+        "https://www.udemy.com/*"
+      ],
+      "js": [
+        "src/platform/caption-flow.js",
+        "src/caption/yt_caption_fe.js",
+        "src/caption/yt_caption_od.js",
+        "src/content.js"
+      ]
+    },
+    {
+      "matches": [
+        "https://*.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.youtube.com/*"
+      ],
+      "js": [
+        "src/caption/yt_timedtext.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "src/injector.js",
+        "src/caption/yt_caption.js",
+        "src/caption/yt_timedtext.js"
+      ],
+      "matches": [
+        "https://*.frontendmasters.com/*",
+        "https://frontendmasters.com/*",
+        "https://*.youtube.com/*",
+        "https://youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.youtube.com/*",
+        "https://*.udemy.com/*",
+        "https://udemy.com/*",
+        "https://www.udemy.com/*"
+      ]
+    }
+  ]
+}
+

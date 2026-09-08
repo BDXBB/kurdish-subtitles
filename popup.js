@@ -9,7 +9,8 @@ const translations = {
     "settings": "Settings",
     "api-key-descrip": "In Case Your IP Got Banned You Can Use Your Own Api Key For Google translation",
     "delete-btn": "Delete",
-    "save-btn": "Save"
+    "save-btn": "Save",
+    "premium-title": "Premium"
   },
   ckb: {
     "label-translate": "چالاککردنی وەرگێڕان",
@@ -19,7 +20,8 @@ const translations = {
     "settings": "ڕێکخستنەکان",
     "api-key-descrip": "ئەگەر IP ـەکەت بلۆک کرا دەتوانی کلیلەکەی خۆت بەکاربەیت بۆ وەرگێڕانی لە گووگڵ",
     "delete-btn": "سڕینەوە",
-    "save-btn": "پاشەکەوتکردن"
+    "save-btn": "پاشەکەوتکردن",
+    "premium-title": "پرێمیۆم"
   },
   ar: {
     "label-translate": "تفعيل الترجمة",
@@ -29,7 +31,8 @@ const translations = {
     "settings": "الإعدادات",
     "api-key-descrip": "في حال تم حظر عنوان IP الخاص بك يمكنك استخدام مفتاح API الخاص بك لترجمة Google",
     "delete-btn": "حذف",
-    "save-btn": "حفظ"
+    "save-btn": "حفظ",
+    "premium-title": "بريميوم"
   }
 };
 
@@ -56,6 +59,8 @@ function updateUILabels(lang) {
 document.addEventListener('DOMContentLoaded', () => {
   const Switch = document.getElementById('toggles-tr');
   const aiToggle = document.getElementById('toggle-ai');
+  const serverTranslateToggle = document.getElementById('toggle-server-translate');
+  const clientFallbackToggle = document.getElementById('toggle-client-fallback');
   const Fromlanguage = document.getElementById('language-select');
   const header = document.getElementById('settings-header');
   const accordion = document.getElementById('settings');
@@ -74,7 +79,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const fontSize = document.getElementById('font-size');
 
   // Default Settings & Saved Settings Based On Storage 
-  chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue', 'MNLANGUAGE'], (result) => {
+  chrome.storage.local.get([
+    'translationEnabled',
+    'Tolanguagevalue',
+    'MNLANGUAGE',
+    'SERVER_TRANSLATE_ENABLED',
+    'CLIENT_FALLBACK_ENABLED',
+  ], (result) => {
     const translationEnabled = result?.translationEnabled ?? true; // Default
     if (Switch) {
       Switch.checked = translationEnabled;
@@ -87,6 +98,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (Changelanguage) {
         Changelanguage.value = result.MNLANGUAGE;
       }
+    }
+    if (serverTranslateToggle) {
+      serverTranslateToggle.checked = result?.SERVER_TRANSLATE_ENABLED !== false;
+    }
+    if (clientFallbackToggle) {
+      clientFallbackToggle.checked = result?.CLIENT_FALLBACK_ENABLED !== false;
     }
   });
   chrome.storage.local.get(['AI_ENABLED'], (result) => {
@@ -130,6 +147,17 @@ document.addEventListener('DOMContentLoaded', () => {
       const isEnabled = aiToggle.checked;
       chrome.storage.local.set({ AI_ENABLED: isEnabled });
       MsgToContent({ type: 'AI_TOGGLE', enabled: isEnabled });
+    });
+  }
+  if (serverTranslateToggle) {
+    serverTranslateToggle.addEventListener('change', () => {
+      chrome.storage.local.set({ SERVER_TRANSLATE_ENABLED: serverTranslateToggle.checked });
+      reloadSubtitlesInPage();
+    });
+  }
+  if (clientFallbackToggle) {
+    clientFallbackToggle.addEventListener('change', () => {
+      chrome.storage.local.set({ CLIENT_FALLBACK_ENABLED: clientFallbackToggle.checked });
     });
   }
 
@@ -197,4 +225,167 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  initPremiumUi();
 });
+
+function sendBackground(type, extra) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type, ...(extra || {}) }, (response) => {
+      if (chrome.runtime.lastError) {
+        resolve({ success: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      resolve(response || { success: false, error: 'No response' });
+    });
+  });
+}
+
+function initPremiumUi() {
+  const statusEl = document.getElementById('license-status');
+  const bannerEl = document.getElementById('platform-banner');
+  const errorEl = document.getElementById('premium-error');
+  const recoveryWrap = document.getElementById('recovery-wrap');
+  const recoveryEl = document.getElementById('recovery-code');
+  const seatsWrap = document.getElementById('seats-wrap');
+  const seatsList = document.getElementById('seats-list');
+  const restoreInput = document.getElementById('restore-code');
+  const subscribeBtn = document.getElementById('premium-subscribe');
+  const verifyBtn = document.getElementById('premium-verify');
+  const restoreBtn = document.getElementById('premium-restore');
+  if (!statusEl || !subscribeBtn) return;
+
+  function setError(message) {
+    if (errorEl) errorEl.textContent = message || '';
+  }
+
+  function showRecovery(code) {
+    if (!code) return;
+    if (recoveryWrap) recoveryWrap.hidden = false;
+    if (recoveryEl) recoveryEl.textContent = code;
+    if (restoreInput && !restoreInput.value) restoreInput.value = code;
+  }
+
+  function renderSeats(seats, recoveryCode) {
+    if (!seatsWrap || !seatsList) return;
+    const list = Array.isArray(seats) ? seats : [];
+    seatsWrap.hidden = list.length === 0;
+    seatsList.innerHTML = '';
+    list.forEach((seat) => {
+      const row = document.createElement('div');
+      row.className = 'seat-row';
+      const label = document.createElement('span');
+      const shortId = String(seat.installation_id || '').slice(0, 8);
+      label.textContent = `${seat.client || 'device'} ${shortId}${seat.current ? ' (this device)' : ''}`;
+      row.appendChild(label);
+      if (!seat.current) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Revoke';
+        btn.addEventListener('click', async () => {
+          setError('');
+          const result = await sendBackground('API_LICENSE_REVOKE', {
+            installation_id: seat.installation_id,
+            recovery_code: recoveryCode || restoreInput?.value?.trim(),
+          });
+          if (!result.success) {
+            setError(result.error || 'Revoke failed');
+            return;
+          }
+          await restoreLicense();
+        });
+        row.appendChild(btn);
+      }
+      seatsList.appendChild(row);
+    });
+  }
+
+  async function refreshStatus() {
+    setError('');
+    const [status, license] = await Promise.all([
+      sendBackground('API_PLATFORM_STATUS'),
+      sendBackground('API_LICENSE'),
+    ]);
+    const licensed = !!(license.licensed || status.license?.licensed);
+    const licenseStatus = license.status || status.license?.status || 'none';
+    if (status.auth_revoked) {
+      statusEl.textContent = 'This installation was revoked. Restore your license with your recovery code.';
+    } else if (status.auth_error_code) {
+      statusEl.textContent = `Authentication failed (${status.auth_error_code}). Captions and AI may use local fallback.`;
+    } else {
+      statusEl.textContent = licensed
+        ? `Premium: ${licenseStatus}`
+        : 'Free plan. Captions and AI stay available.';
+    }
+    showRecovery(status.recovery_code || license.recovery_code);
+    if (bannerEl) {
+      if (status.maintenance_mode) {
+        bannerEl.hidden = false;
+        bannerEl.textContent = 'The service is in maintenance mode.';
+      } else if (status.force_update) {
+        bannerEl.hidden = false;
+        bannerEl.textContent = 'A required update is available. Please update the extension.';
+      } else {
+        bannerEl.hidden = true;
+        bannerEl.textContent = '';
+      }
+    }
+    if (status.pending_order_id && verifyBtn) {
+      verifyBtn.textContent = 'Verify payment';
+    }
+  }
+
+  async function restoreLicense() {
+    const code = restoreInput?.value?.trim();
+    if (!code) {
+      setError('Enter a recovery code.');
+      return;
+    }
+    setError('');
+    const result = await sendBackground('API_LICENSE_RECOVER', { recovery_code: code });
+    if (result.error_code === 'seat_limit_reached') {
+      setError(result.error || 'Device limit reached. Revoke another device to continue.');
+      renderSeats(result.seats || [], code);
+      return;
+    }
+    if (!result.success) {
+      setError(result.error || 'Restore failed');
+      return;
+    }
+    if (seatsWrap) seatsWrap.hidden = true;
+    await sendBackground('API_SAVE_RECOVERY', { recovery_code: code });
+    await refreshStatus();
+  }
+
+  subscribeBtn.addEventListener('click', async () => {
+    setError('');
+    const result = await sendBackground('API_BILLING_CREATE');
+    if (!result.success) {
+      setError(result.error || 'Unable to start payment');
+      return;
+    }
+    statusEl.textContent = 'Payment opened. After paying, click Verify payment.';
+  });
+
+  if (verifyBtn) {
+    verifyBtn.addEventListener('click', async () => {
+      setError('');
+      const result = await sendBackground('API_BILLING_VERIFY');
+      if (!result.success) {
+        setError(result.error || 'Verify failed');
+        return;
+      }
+      if (result.recovery_code) {
+        showRecovery(result.recovery_code);
+      }
+      await refreshStatus();
+    });
+  }
+
+  if (restoreBtn) {
+    restoreBtn.addEventListener('click', () => {
+      restoreLicense();
+    });
+  }
+
+  refreshStatus();
+}

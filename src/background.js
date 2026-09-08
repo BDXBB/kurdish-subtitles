@@ -1,34 +1,13 @@
-// We Need Something Make Our Extension Working When We Load & Reload The Pages
+if (typeof importScripts === 'function' && typeof self.KurdishPlatform === 'undefined') {
+  importScripts('platform/config.js', 'platform/hmac.js', 'platform/api.js', 'platform/caption-flow.js');
+}
 
-// We Don't needed any more myabee 
-
-// function MsgToContent(message) {
-//     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-//         if (tabs[0] && tabs[0].id) {
-//         chrome.tabs.sendMessage(tabs[0].id, message);
-//         }
-//     });
-//     }
-
-// chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-//     // console.log("Rs") Debagging I know But It Working < ` _ ` > 
-//   if (changeInfo.status === "complete") {
-//     // console.log("Rss")
-//     chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue'], (result) => {
-//       const isEnabled = result.translationEnabled === true;
-//       const lang = result.Tolanguagevalue || 'ckb';
-
-//       if (isEnabled) {
-//         //   console.log("Rssssas")
-//          MsgToContent({ type: 'LANGUAGE_IS', language: lang });
-//          MsgToContent({ type: 'TOGGLE_IS', enabled: isEnabled });
-//       }
-//     });
-//   }
-// });
-
-
-/// Just Default settings & notifications 
+const LEGACY_LOCAL_API_BASES = new Set([
+  'http://127.0.0.1:8081',
+  'http://localhost:8081',
+  'http://127.0.0.1:8080',
+  'http://localhost:8080',
+]);
 
 function ensureDefaults() {
   const defaults = {
@@ -36,7 +15,9 @@ function ensureDefaults() {
     Tolanguagevalue: 'ckb',
     MNLANGUAGE: 'ckb',
     FONT_SIZE: 20,
-    AI_ENABLED: false // It's not finished and it doesn't work well
+    AI_ENABLED: false,
+    SERVER_TRANSLATE_ENABLED: true,
+    CLIENT_FALLBACK_ENABLED: true,
   };
   return new Promise((resolve) => {
     chrome.storage.local.get(Object.keys(defaults), (current) => {
@@ -55,112 +36,142 @@ function ensureDefaults() {
   });
 }
 
+async function migrateStorageSchema() {
+  const keys = KurdishPlatform.storageKeys;
+  const stored = await KurdishPlatform.storageGet([keys.schemaVersion, keys.apiBase]);
+  const currentVersion = Number(stored[keys.schemaVersion] || 0);
+  const updates = {};
+
+  if (currentVersion < 1) {
+    const apiBase = String(stored[keys.apiBase] || '').replace(/\/+$/, '');
+    if (!apiBase || LEGACY_LOCAL_API_BASES.has(apiBase)) {
+      updates[keys.apiBase] = KurdishPlatform.DEFAULT_API_BASE;
+    }
+    updates[keys.schemaVersion] = KurdishPlatform.STORAGE_SCHEMA_VERSION;
+  }
+
+  if (Object.keys(updates).length) {
+    await KurdishPlatform.storageSet(updates);
+  }
+}
+
 chrome.runtime.onInstalled.addListener((details) => {
   const reason = details.reason;
   if (reason === 'install' || reason === 'update') {
-    // Keep existing settings/cache; only fill missing defaults.
-    ensureDefaults();
+    ensureDefaults()
+      .then(() => migrateStorageSchema())
+      .then(() => bootstrapPlatform())
+      .catch(() => {});
   }
 
-  if (reason === "install") {
+  if (reason === 'install') {
     chrome.notifications.create({
       type: 'basic',
       iconUrl: chrome.runtime.getURL('src/icons/128.png'),
       title: 'Kurdish Subtitles Installed',
-      message: 'Thanks for installing Kurdish Subtitles'
+      message: 'Thanks for installing Kurdish Subtitles',
     });
-  } else if (reason === "update") {
+  } else if (reason === 'update') {
     chrome.notifications.create({
       type: 'basic',
       iconUrl: chrome.runtime.getURL('src/icons/128.png'),
       title: 'Kurdish Subtitles Updated',
-      message: `The extension has been updated to version ${chrome.runtime.getManifest().version}`
+      message: `Updated to version ${chrome.runtime.getManifest().version}`,
     });
   }
 });
-
-const DNR_RULE_ID = 1;
-const DEFAULT_DESTINATION_LANGUAGE = 'ckb';
-const ENABLE_TIMEDTEXT_DNR = false;
-
-function getStoredTranslationSettings(callback) {
-  chrome.storage.local.get(
-    { translationEnabled: true, Tolanguagevalue: DEFAULT_DESTINATION_LANGUAGE },
-    (result) => {
-      callback(result || {});
-    }
-  );
-}
-
-async function updateDnrRules(translationEnabled, language) {
-  if (!chrome.declarativeNetRequest) return;
-  const destinationLanguage = language || DEFAULT_DESTINATION_LANGUAGE;
-  try {
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: [DNR_RULE_ID]
-    });
-  } catch (error) {
-  }
-
-  if (!ENABLE_TIMEDTEXT_DNR) return;
-  if (translationEnabled && destinationLanguage) {
-    try {
-      await chrome.declarativeNetRequest.updateDynamicRules({
-        addRules: [
-          {
-            id: DNR_RULE_ID,
-            priority: 1,
-            action: {
-              type: 'redirect',
-              redirect: {
-                transform: {
-                  queryTransform: {
-                    addOrReplaceParams: [{ key: 'tlang', value: destinationLanguage }]
-                  }
-                }
-              }
-            },
-            condition: {
-              urlFilter: 'api/timedtext',
-              domains: ['youtube.com'],
-              resourceTypes: ['xmlhttprequest']
-            }
-          }
-        ]
-      });
-    } catch (error) {
-    }
-  }
-}
-
-function refreshDnrFromStorage() {
-  getStoredTranslationSettings((settings) => {
-    const enabled = settings.translationEnabled !== false;
-    const language = settings.Tolanguagevalue || DEFAULT_DESTINATION_LANGUAGE;
-    updateDnrRules(enabled, language);
-  });
-}
 
 chrome.runtime.onStartup?.addListener(() => {
-  refreshDnrFromStorage();
+  migrateStorageSchema()
+    .then(() => bootstrapPlatform())
+    .catch(() => {});
 });
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'local') return;
-  if (changes.translationEnabled || changes.Tolanguagevalue) {
-    refreshDnrFromStorage();
+migrateStorageSchema()
+  .then(() => ensureDefaults())
+  .then(() => bootstrapPlatform())
+  .catch(() => {});
+
+async function bootstrapPlatform() {
+  try {
+    await KurdishPlatform.ensureInstallation();
+    await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/installations/authenticate');
+    await refreshClientConfig();
+    try {
+      const base = await KurdishPlatform.getApiBase();
+      await fetch(base + '/api/v1/health', { method: 'GET', headers: { Accept: 'application/json' } });
+    } catch (error) {
+      // ignore health probe failures
+    }
+  } catch (error) {
+    console.warn('[Platform] Bootstrap failed:', error && error.message ? error.message : error);
   }
-});
+}
 
-refreshDnrFromStorage();
+async function refreshClientConfig() {
+  const keys = KurdishPlatform.storageKeys;
+  const [configRes, versionRes] = await Promise.all([
+    KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/client/config'),
+    KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/version'),
+  ]);
+  const updates = {};
+  if (configRes.ok && configRes.json?.success) {
+    updates[keys.clientConfig] = {
+      feature_flags: configRes.json.feature_flags || {},
+      client: configRes.json.client || {},
+      version: configRes.json.version || {},
+    };
+    updates[keys.maintenance] = !!configRes.json.version?.maintenance_mode;
+    updates[keys.forceUpdate] = !!configRes.json.version?.force_update;
+  }
+  if (versionRes.ok && versionRes.json?.success) {
+    updates[keys.versionInfo] = versionRes.json;
+    updates[keys.maintenance] = !!versionRes.json.maintenance_mode;
+    updates[keys.forceUpdate] = !!versionRes.json.force_update;
+  }
+  if (Object.keys(updates).length) {
+    await KurdishPlatform.storageSet(updates);
+  }
+  return updates;
+}
 
-// ==================== AI Proxy Handler ====================
-// Handle AI requests from content script to bypass CORS
+function publicError(result, fallback) {
+  return result.json?.error || fallback;
+}
 
+function isPrivilegedSender(sender) {
+  return !sender || !sender.tab;
+}
+
+function stripSecrets(payload, sender) {
+  if (!payload || typeof payload !== 'object') return payload;
+  if (isPrivilegedSender(sender)) return payload;
+  const copy = { ...payload };
+  delete copy.recovery_code;
+  delete copy.secret;
+  delete copy.installation_secret;
+  return copy;
+}
+
+function isAiFetchAllowed(endpoint) {
+  let url;
+  try {
+    url = new URL(String(endpoint || ''));
+  } catch (error) {
+    return false;
+  }
+  if (url.protocol !== 'https:') {
+    return false;
+  }
+  const origin = url.origin;
+  const allow = KurdishPlatform.AI_FETCH_ALLOWLIST || [];
+  if (allow.some((prefix) => origin === prefix || String(endpoint).startsWith(prefix + '/'))) {
+    return true;
+  }
+  return false;
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-
-  // Handle ping to wake up service worker
   if (message.type === 'PING') {
     sendResponse({ pong: true });
     return false;
@@ -170,48 +181,470 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleAiFetch(message.payload, sender).then(sendResponse).catch((error) => {
       sendResponse({ success: false, error: error.message || 'AI request failed' });
     });
-    return true; // Keep channel open for async
+    return true;
   }
-  return false;
-});
 
-async function handleAiFetch(payload, sender) {
-  const { endpoint, options } = payload;
-
-
-  // Ensure method is set
-  const fetchOptions = {
-    method: options?.method || 'GET',
-    headers: options?.headers || {}
+  const handlers = {
+    API_HEALTH: handleHealth,
+    API_CAPTIONS_RESOLVE: handleCaptionsResolve,
+    API_CAPTIONS_GET: handleCaptionsGet,
+    API_CAPTIONS_UPLOAD_TRANSLATION: handleCaptionsUploadTranslation,
+    API_AI_TRANSLATE: handleAiTranslateText,
+    API_AI_TRANSLATE_CAPTIONS: handleAiTranslateCaptions,
+    API_MODELS: handleModels,
+    API_CHAT: handleChat,
+    API_SUBSCRIPTION_PLANS: handleSubscriptionPlans,
+    API_LICENSE: handleLicense,
+    API_LICENSE_RECOVER: handleLicenseRecover,
+    API_LICENSE_SEATS: handleLicenseSeats,
+    API_LICENSE_REVOKE: handleLicenseRevoke,
+    API_BILLING_CREATE: handleBillingCreate,
+    API_BILLING_VERIFY: handleBillingVerify,
+    API_PLATFORM_STATUS: handlePlatformStatus,
+    API_SAVE_RECOVERY: handleSaveRecovery,
   };
 
-  // Only add body for methods that support it
-  if (options?.body && ['POST', 'PUT', 'PATCH'].includes(fetchOptions.method)) {
-    fetchOptions.body = options.body;
+  const handler = handlers[message.type];
+  if (!handler) {
+    return false;
   }
 
+  handler(message, sender).then((result) => {
+    sendResponse(stripSecrets(result, sender));
+  }).catch((error) => {
+    sendResponse({ success: false, error: error.message || 'Request failed' });
+  });
+  return true;
+});
+
+async function handleHealth() {
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/health');
+  if (!result.ok || !result.json?.success) {
+    return { success: false, error: publicError(result, 'Service unavailable') };
+  }
+  return { success: true, service: result.json.service, version: result.json.version };
+}
+
+async function handleCaptionsResolve(message) {
+  const body = {
+    source: message.source,
+    source_id: message.sourceId,
+    language: message.language || 'en',
+  };
+  if (message.translateTo) {
+    body.translate_to = message.translateTo;
+  }
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/captions/resolve', body);
+  if (!result.ok || !result.json?.success || !Array.isArray(result.json.segments)) {
+    return {
+      success: false,
+      error: publicError(result, 'Captions unavailable'),
+      error_code: result.json?.error_code,
+      status: result.status,
+    };
+  }
+
+  const target = message.translateTo || null;
+  const picked = target
+    ? (globalThis.KurdishCaptionFlow || {}).pickResolvedTranslation?.(result.json, target)
+    : null;
+
+  return {
+    success: true,
+    caption_id: result.json.caption_id || null,
+    segments: result.json.segments,
+    cached: !!result.json.cached,
+    provider: result.json.provider || null,
+    translations: result.json.translations || null,
+    translation: picked,
+  };
+}
+
+async function handleCaptionsGet(message) {
+  const captionId = message.captionId;
+  if (!captionId) {
+    return { success: false, error: 'caption_id required' };
+  }
+  let path = '/api/v1/captions/' + encodeURIComponent(captionId);
+  if (message.translateTo) {
+    path += '?translate_to=' + encodeURIComponent(message.translateTo);
+  }
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', path);
+  if (!result.ok || !result.json?.success) {
+    return {
+      success: false,
+      error: publicError(result, 'Caption unavailable'),
+      error_code: result.json?.error_code,
+      status: result.status,
+    };
+  }
+  const target = message.translateTo || null;
+  const picked = target
+    ? (globalThis.KurdishCaptionFlow || {}).pickResolvedTranslation?.(result.json, target)
+    : null;
+  return {
+    success: true,
+    caption_id: result.json.caption_id || captionId,
+    segments: result.json.segments || [],
+    cached: !!result.json.cached,
+    translations: result.json.translations || null,
+    translation: picked,
+  };
+}
+
+async function handleCaptionsUploadTranslation(message) {
+  const body = {
+    source: message.source,
+    source_id: message.sourceId,
+    source_language: message.sourceLanguage || 'en',
+    target_language: message.targetLanguage,
+    segments: message.segments,
+  };
+  if (message.captionId) {
+    body.caption_id = message.captionId;
+  }
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/captions/translations', body);
+  if (result.status === 409) {
+    return {
+      success: false,
+      error_code: result.json?.error_code || 'trusted_translation_exists',
+      error: publicError(result, 'Trusted translation exists'),
+      status: 409,
+    };
+  }
+  if (!result.ok || result.json?.success === false) {
+    return {
+      success: false,
+      error: publicError(result, 'Upload failed'),
+      error_code: result.json?.error_code,
+      status: result.status,
+    };
+  }
+  return { success: true, ...(result.json || {}) };
+}
+
+async function handleAiTranslateText(message) {
+  const body = {
+    source_language: message.sourceLanguage || 'en',
+    target_language: message.targetLanguage || 'ckb',
+    text: message.text,
+  };
+  if (message.provider) body.provider = message.provider;
+  if (message.model) body.model = message.model;
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/ai/translate', body);
+  if (!result.ok || !result.json?.success) {
+    return {
+      success: false,
+      error: publicError(result, 'Translation unavailable'),
+      error_code: result.json?.error_code,
+      status: result.status,
+      use_fallback: (globalThis.KurdishCaptionFlow || {}).shouldUseClientFallback?.(
+        result.json?.error_code,
+        result.status,
+      ),
+    };
+  }
+  return {
+    success: true,
+    translation: result.json.translation,
+    provider: result.json.provider,
+    model: result.json.model,
+    request_id: result.json.request_id,
+    usage: result.json.usage,
+    meta: result.json.meta,
+    guide_version: result.json.guide_version,
+  };
+}
+
+async function handleAiTranslateCaptions(message) {
+  const body = {
+    source_language: message.sourceLanguage || 'en',
+    target_language: message.targetLanguage || 'ckb',
+    video_id: message.videoId,
+    source: message.source || 'youtube',
+    captions: message.captions,
+  };
+  if (message.provider) body.provider = message.provider;
+  if (message.model) body.model = message.model;
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/ai/translate', body);
+  if (!result.ok || !result.json?.success || !Array.isArray(result.json.segments)) {
+    return {
+      success: false,
+      error: publicError(result, 'Caption translation unavailable'),
+      error_code: result.json?.error_code,
+      status: result.status,
+      use_fallback: (globalThis.KurdishCaptionFlow || {}).shouldUseClientFallback?.(
+        result.json?.error_code,
+        result.status,
+      ),
+    };
+  }
+  return {
+    success: true,
+    segments: result.json.segments,
+    trusted: result.json.trusted !== false,
+    cached: !!result.json.cached,
+    provider: result.json.provider,
+    model: result.json.model,
+    request_id: result.json.request_id,
+    usage: result.json.usage,
+    meta: result.json.meta,
+    guide_version: result.json.guide_version,
+    translation_id: result.json.translation_id,
+  };
+}
+
+async function handleModels() {
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/models');
+  if (!result.ok || !result.json?.success) {
+    return { success: false, error: publicError(result, 'Models unavailable') };
+  }
+  return {
+    success: true,
+    default_provider: result.json.default_provider,
+    providers: result.json.providers || [],
+    models: result.json.models || [],
+  };
+}
+
+async function handleChat(message) {
+  const payload = {
+    messages: message.messages,
+  };
+  if (message.language) {
+    payload.language = message.language;
+  }
+  if (message.provider && message.provider !== 'auto') {
+    payload.provider = message.provider;
+  }
+  if (message.model && message.model !== 'auto') {
+    payload.model = message.model;
+  }
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/chat', payload);
+  if (!result.ok || !result.json?.success || !result.json.content) {
+    return {
+      success: false,
+      error: publicError(result, 'AI request failed'),
+      error_code: result.json?.error_code,
+    };
+  }
+  return {
+    success: true,
+    content: result.json.content,
+    provider: result.json.provider,
+    model: result.json.model,
+    request_id: result.json.request_id,
+    usage: result.json.usage,
+  };
+}
+
+async function handleSubscriptionPlans() {
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/subscription-plans');
+  if (!result.ok || !result.json?.success) {
+    return { success: false, error: publicError(result, 'Plans unavailable') };
+  }
+  return {
+    success: true,
+    plans: result.json.plans || result.json.data || [],
+  };
+}
+
+async function handleLicense(_message, sender) {
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/license');
+  if (!result.ok) {
+    return { success: false, error: publicError(result, 'License unavailable') };
+  }
+  const json = result.json || {};
+  if (json.recovery_code) {
+    await persistRecoveryCode(json.recovery_code);
+  }
+  await KurdishPlatform.storageSet({
+    [KurdishPlatform.storageKeys.licenseSnapshot]: {
+      licensed: !!json.licensed,
+      status: json.status,
+      product_code: json.product_code,
+      expires_at: json.expires_at,
+      features: json.features || [],
+      seats: json.seats,
+    },
+  });
+  return { ...json, success: json.success !== false };
+}
+
+async function handleLicenseRecover(message) {
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/license/recover', {
+    recovery_code: message.recovery_code,
+  });
+  if (result.status === 409 && result.json?.error_code === 'seat_limit_reached') {
+    return {
+      success: false,
+      error_code: 'seat_limit_reached',
+      error: result.json.error,
+      seats: result.json.seats || [],
+      limits: result.json.limits || {},
+    };
+  }
+  if (!result.ok || result.json?.success === false) {
+    return {
+      success: false,
+      error: publicError(result, 'Recovery failed'),
+      error_code: result.json?.error_code,
+    };
+  }
+  return result.json;
+}
+
+async function handleLicenseSeats() {
+  const result = await KurdishPlatform.apiRequestWithRetry('GET', '/api/v1/license/seats');
+  if (!result.ok) {
+    return { success: false, error: publicError(result, 'Seats unavailable') };
+  }
+  return result.json;
+}
+
+async function handleLicenseRevoke(message) {
+  const result = await KurdishPlatform.apiRequestWithRetry(
+    'POST',
+    '/api/v1/license/seats/' + encodeURIComponent(message.installation_id) + '/revoke',
+    { recovery_code: message.recovery_code },
+  );
+  if (!result.ok) {
+    return {
+      success: false,
+      error: publicError(result, 'Revoke failed'),
+      error_code: result.json?.error_code,
+    };
+  }
+  return result.json;
+}
+
+async function handleBillingCreate(message) {
+  const productCode = message.product_code || 'premium_monthly';
+  const result = await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/billing/orders', {
+    product_code: productCode,
+  });
+  if (!result.ok || !result.json?.success) {
+    return { success: false, error: publicError(result, 'Unable to start payment') };
+  }
+  await KurdishPlatform.storageSet({
+    [KurdishPlatform.storageKeys.pendingOrderId]: result.json.order_id,
+  });
+  const redirect = result.json.payment?.redirect_uri;
+  if (redirect) {
+    chrome.tabs.create({ url: redirect });
+  }
+  return {
+    success: true,
+    order_id: result.json.order_id,
+    redirect_uri: redirect,
+    amount: result.json.amount,
+    currency: result.json.currency,
+  };
+}
+
+async function handleBillingVerify(message) {
+  const keys = KurdishPlatform.storageKeys;
+  const stored = await KurdishPlatform.storageGet([keys.pendingOrderId]);
+  const orderId = message.order_id || stored[keys.pendingOrderId];
+  if (!orderId) {
+    return { success: false, error: 'No pending order' };
+  }
+  const result = await KurdishPlatform.apiRequestWithRetry(
+    'POST',
+    '/api/v1/billing/orders/' + encodeURIComponent(orderId) + '/verify',
+  );
+  if (!result.ok || result.json?.success === false) {
+    return { success: false, error: publicError(result, 'Verify failed') };
+  }
+  if (result.json.recovery_code) {
+    await persistRecoveryCode(result.json.recovery_code);
+  }
+  if (result.json.status === 'paid') {
+    await KurdishPlatform.storageSet({ [keys.pendingOrderId]: '' });
+  }
+  return result.json;
+}
+
+async function handlePlatformStatus(_message, sender) {
+  const keys = KurdishPlatform.storageKeys;
+  const stored = await KurdishPlatform.storageGet([
+    keys.installationId,
+    keys.recoveryCode,
+    keys.licenseSnapshot,
+    keys.clientConfig,
+    keys.versionInfo,
+    keys.maintenance,
+    keys.forceUpdate,
+    keys.pendingOrderId,
+    keys.apiBase,
+    keys.authErrorCode,
+    keys.authRevoked,
+    keys.serverTranslateEnabled,
+    keys.clientFallbackEnabled,
+  ]);
+  return {
+    success: true,
+    installation_id: stored[keys.installationId] || '',
+    has_recovery_code: !!stored[keys.recoveryCode],
+    recovery_code: isPrivilegedSender(sender) ? (stored[keys.recoveryCode] || '') : '',
+    auth_error_code: stored[keys.authErrorCode] || '',
+    auth_revoked: !!stored[keys.authRevoked],
+    license: stored[keys.licenseSnapshot] || { licensed: false },
+    config: stored[keys.clientConfig] || {},
+    version: stored[keys.versionInfo] || {},
+    maintenance_mode: !!stored[keys.maintenance],
+    force_update: !!stored[keys.forceUpdate],
+    pending_order_id: stored[keys.pendingOrderId] || '',
+    api_base: stored[keys.apiBase] || KurdishPlatform.DEFAULT_API_BASE,
+    server_translate_enabled: stored[keys.serverTranslateEnabled] !== false,
+    client_fallback_enabled: stored[keys.clientFallbackEnabled] !== false,
+  };
+}
+
+async function handleSaveRecovery(message) {
+  if (message.recovery_code) {
+    await persistRecoveryCode(message.recovery_code);
+  }
+  return { success: true };
+}
+
+async function persistRecoveryCode(code) {
+  if (!code) return;
+  await KurdishPlatform.storageSet({
+    [KurdishPlatform.storageKeys.recoveryCode]: code,
+  });
+}
+
+async function handleAiFetch(payload) {
+  const { endpoint, options } = payload || {};
+  if (!isAiFetchAllowed(endpoint)) {
+    return { success: false, error: 'Endpoint not allowed' };
+  }
+  const fetchOptions = {
+    method: options?.method || 'GET',
+    headers: options?.headers || {},
+  };
+  if (options?.body && ['POST', 'PUT', 'PATCH'].includes(String(fetchOptions.method).toUpperCase())) {
+    fetchOptions.body = options.body;
+  }
   try {
     const response = await fetch(endpoint, fetchOptions);
     const text = await response.text();
-
-
-    // Always return success: true for successful network requests
-    // Let content script handle HTTP status codes
     return {
       success: true,
       status: response.status,
       statusText: response.statusText,
-      text: text,
+      text,
       ok: response.ok,
       headers: Array.from(response.headers.entries()).reduce((obj, [key, val]) => {
         obj[key] = val;
         return obj;
-      }, {})
+      }, {}),
     };
   } catch (error) {
     return {
       success: false,
-      error: error.message || 'Network error'
+      error: error.message || 'Network error',
     };
   }
 }

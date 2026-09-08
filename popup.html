@@ -6,7 +6,7 @@
   <style>
     body {
       font-family: sans-serif;
-      width: 250px;
+      width: 300px;
       padding: 10px;
       background-color: #2d2d2d;
       color: #f0f0f0;
@@ -121,6 +121,61 @@
       border: 1px solid #777;
       min-width: 200px;
     }
+    .premium-box {
+      margin-top: 12px;
+      padding: 10px;
+      border: 1px solid #555;
+      border-radius: 6px;
+      background: #333;
+    }
+    .premium-box h5 {
+      margin: 0 0 8px 0;
+    }
+    .premium-status, .premium-banner, .premium-error, .premium-note {
+      font-size: 12px;
+      margin: 6px 0;
+    }
+    .premium-banner {
+      color: #ffcc66;
+    }
+    .premium-error {
+      color: #ff8a8a;
+    }
+    .premium-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0;
+    }
+    .premium-actions button, #premium-restore, #premium-subscribe, #premium-verify {
+      background-color: #3d7ea6;
+    }
+    .seat-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      margin: 4px 0;
+    }
+    .seat-row button {
+      background-color: #c0392b;
+      padding: 4px 8px;
+      font-size: 11px;
+    }
+    #recovery-code {
+      word-break: break-all;
+      font-family: monospace;
+      font-size: 11px;
+      background: #222;
+      padding: 6px;
+      border-radius: 4px;
+    }
+    #restore-code {
+      min-width: 100%;
+      box-sizing: border-box;
+      margin-top: 6px;
+    }
   </style>
 </head>
 <body>
@@ -136,6 +191,20 @@
     <label for="toggle-ai">AI Tools</label>
     <label class="switch">
       <input type="checkbox" id="toggle-ai">
+      <span class="slider"></span>
+    </label>
+  </div>
+  <div class="Contener-setting">
+    <label for="toggle-server-translate">Server translation</label>
+    <label class="switch">
+      <input type="checkbox" id="toggle-server-translate">
+      <span class="slider"></span>
+    </label>
+  </div>
+  <div class="Contener-setting">
+    <label for="toggle-client-fallback">Fallback translation</label>
+    <label class="switch">
+      <input type="checkbox" id="toggle-client-fallback">
       <span class="slider"></span>
     </label>
   </div>
@@ -186,6 +255,31 @@
         <button id="save-api-key" data-i18n="save-btn">Save</button>
       </div>
     </div>
+  </div>
+
+  <div class="premium-box" id="premium-box">
+    <h5 data-i18n="premium-title">Premium</h5>
+    <div class="premium-banner" id="platform-banner" hidden></div>
+    <p class="premium-status" id="license-status">Checking license…</p>
+    <p class="premium-note" id="premium-note">Captions and AI stay available without a subscription.</p>
+    <div class="premium-actions">
+      <button type="button" id="premium-subscribe">Subscribe</button>
+      <button type="button" id="premium-verify">Verify payment</button>
+    </div>
+    <div id="recovery-wrap" hidden>
+      <label for="recovery-code">Recovery code (save this)</label>
+      <div id="recovery-code"></div>
+    </div>
+    <label for="restore-code">Restore license</label>
+    <input type="text" id="restore-code" placeholder="KT-...." autocomplete="off">
+    <div class="premium-actions">
+      <button type="button" id="premium-restore">Restore</button>
+    </div>
+    <div id="seats-wrap" hidden>
+      <p class="premium-note">This recovery code is already used on the maximum number of devices. Revoke one, then restore again.</p>
+      <div id="seats-list"></div>
+    </div>
+    <p class="premium-error" id="premium-error"></p>
   </div>
 
   <!-- Connect popup html with content.js Feature Control -->

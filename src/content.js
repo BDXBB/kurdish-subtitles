@@ -12,6 +12,9 @@ let settings = {
 let subtitleIntervalId = null;  // To Stop old setInterval
 let subtitles = null;
 let subtitlesAreTranslated = false;
+let lastResolvedCaptionId = null;
+let lastResolvedCaptionSource = null;
+let lastResolvedCaptionSourceId = null;
 let activeVideo = null;
 let hoverVideoId = null;
 let hoverVideoElement = null;
@@ -389,6 +392,265 @@ async function pingBackground() {
   });
 }
 
+function sendBackgroundMessage(message, timeoutMs) {
+  timeoutMs = timeoutMs || 15000;
+  return new Promise((resolve) => {
+    const finish = (value) => resolve(value || { success: false, error: 'empty_response' });
+    const timer = setTimeout(() => finish({ success: false, error: 'timeout' }), timeoutMs);
+
+    const handleResponse = (response) => {
+      clearTimeout(timer);
+      if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.lastError) {
+        finish({ success: false, error: chrome.runtime.lastError.message });
+        return;
+      }
+      finish(response);
+    };
+
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try {
+        chrome.runtime.sendMessage(message, handleResponse);
+        return;
+      } catch (error) {
+        clearTimeout(timer);
+        finish({ success: false, error: error.message || 'send_failed' });
+        return;
+      }
+    }
+
+    if (typeof window !== 'undefined' && window.KurdishNative && typeof window.KurdishNative.post === 'function') {
+      window.KurdishNative.post(message, timeoutMs).then((response) => {
+        clearTimeout(timer);
+        finish(response);
+      }).catch((error) => {
+        clearTimeout(timer);
+        finish({ success: false, error: error.message || 'bridge_failed' });
+      });
+      return;
+    }
+
+    clearTimeout(timer);
+    finish({ success: false, error: 'runtime_unavailable' });
+  });
+}
+
+function normalizeLaravelSegments(segments) {
+  const flow = globalThis.KurdishCaptionFlow;
+  if (flow && typeof flow.normalizeSegments === 'function') {
+    return flow.normalizeSegments(segments);
+  }
+  if (!Array.isArray(segments)) return [];
+  return segments
+    .map((seg, index) => ({
+      id: seg.id != null ? String(seg.id) : ('s' + index),
+      start: Number(seg.start),
+      end: Number(seg.end),
+      text: String(seg.text || ''),
+    }))
+    .filter((seg) => Number.isFinite(seg.start) && Number.isFinite(seg.end) && seg.text);
+}
+
+function reattachCaptionTiming(originalSegments, translatedSegments) {
+  const flow = globalThis.KurdishCaptionFlow;
+  if (flow && typeof flow.reattachTiming === 'function') {
+    return flow.reattachTiming(originalSegments, translatedSegments);
+  }
+  return normalizeLaravelSegments(translatedSegments);
+}
+
+async function getTranslatePreferences() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(
+      {
+        SERVER_TRANSLATE_ENABLED: true,
+        CLIENT_FALLBACK_ENABLED: true,
+        Tolanguagevalue: 'ckb',
+      },
+      (result) => resolve(result || {}),
+    );
+  });
+}
+
+async function tryLaravelCaptions(source, sourceId, language, translateTo) {
+  if (!sourceId) return null;
+  try {
+    const response = await sendBackgroundMessage({
+      type: 'API_CAPTIONS_RESOLVE',
+      source,
+      sourceId,
+      language: language || 'en',
+      translateTo: translateTo || undefined,
+    }, 20000);
+    if (!response || !response.success || !Array.isArray(response.segments) || !response.segments.length) {
+      return null;
+    }
+    return response;
+  } catch (error) {
+    console.warn('[KCFS] Laravel captions failed:', error.message);
+    return null;
+  }
+}
+
+async function translateCaptionsViaServer(source, sourceId, sourceSegments, targetLang) {
+  const captions = normalizeLaravelSegments(sourceSegments).map((seg) => ({
+    id: seg.id,
+    start: seg.start,
+    end: seg.end,
+    text: seg.text,
+  }));
+  try {
+    const response = await sendBackgroundMessage({
+      type: 'API_AI_TRANSLATE_CAPTIONS',
+      sourceLanguage: 'en',
+      targetLanguage: targetLang,
+      videoId: sourceId,
+      source,
+      captions,
+    }, 120000);
+    return response;
+  } catch (error) {
+    return { success: false, error: error.message || 'server_translate_failed', use_fallback: true };
+  }
+}
+
+async function uploadClientCaptionTranslation(source, sourceId, sourceLanguage, targetLanguage, segments, captionId) {
+  try {
+    return await sendBackgroundMessage({
+      type: 'API_CAPTIONS_UPLOAD_TRANSLATION',
+      source,
+      sourceId,
+      sourceLanguage,
+      targetLanguage,
+      captionId: captionId || undefined,
+      segments: normalizeLaravelSegments(segments).map((seg) => ({
+        id: seg.id,
+        start: seg.start,
+        end: seg.end,
+        text: seg.text,
+      })),
+    }, 30000);
+  } catch (error) {
+    return { success: false, error: error.message || 'upload_failed' };
+  }
+}
+
+async function applyLaravelCaptionsIfAvailable(source, sourceId, cacheId) {
+  const prefs = await getTranslatePreferences();
+  const targetLang = normalizeLang(prefs.Tolanguagevalue || settings.Tolanguagevalue || 'ckb');
+  const wantTranslate = targetLang && targetLang !== 'en';
+  const response = await tryLaravelCaptions(
+    source,
+    sourceId,
+    'en',
+    wantTranslate ? targetLang : undefined,
+  );
+  if (!response) return null;
+
+  const sourceSegments = normalizeLaravelSegments(response.segments);
+  if (!sourceSegments.length) return null;
+
+  lastResolvedCaptionId = response.caption_id || null;
+  lastResolvedCaptionSource = source;
+  lastResolvedCaptionSourceId = sourceId;
+
+  if (wantTranslate && response.translation && Array.isArray(response.translation.segments) && response.translation.segments.length) {
+    const merged = reattachCaptionTiming(sourceSegments, response.translation.segments);
+    subtitlesAreTranslated = true;
+    setSubtitleStatusReason(null);
+    if (cacheId) {
+      queueSubtitleCacheSave(cacheId, targetLang, merged, true);
+    }
+    return merged;
+  }
+
+  if (wantTranslate) {
+    const ensured = await ensureServerOrFallbackTranslation(
+      source,
+      sourceId,
+      sourceSegments,
+      cacheId,
+      false,
+    );
+    if (ensured && ensured.length) {
+      return ensured;
+    }
+  }
+
+  subtitlesAreTranslated = false;
+  setSubtitleStatusReason(null);
+  if (cacheId) {
+    queueSubtitleCacheSave(cacheId, targetLang, sourceSegments, false);
+  }
+  return sourceSegments;
+}
+
+async function ensureServerOrFallbackTranslation(source, sourceId, sourceSegments, cacheId, alreadyTranslated) {
+  if (!sourceSegments || !sourceSegments.length) return null;
+  const prefs = await getTranslatePreferences();
+  const targetLang = normalizeLang(prefs.Tolanguagevalue || settings.Tolanguagevalue || 'ckb');
+  const normalized = normalizeLaravelSegments(sourceSegments);
+
+  if (alreadyTranslated || !targetLang || targetLang === 'en') {
+    subtitlesAreTranslated = !!alreadyTranslated || targetLang === 'en';
+    return normalized;
+  }
+
+  if (prefs.SERVER_TRANSLATE_ENABLED !== false) {
+    const server = await translateCaptionsViaServer(source, sourceId, normalized, targetLang);
+    if (server && server.success && Array.isArray(server.segments) && server.segments.length) {
+      const merged = reattachCaptionTiming(normalized, server.segments);
+      subtitlesAreTranslated = true;
+      setSubtitleStatusReason(null);
+      if (cacheId) queueSubtitleCacheSave(cacheId, targetLang, merged, true);
+      return merged;
+    }
+    if (server && prefs.CLIENT_FALLBACK_ENABLED === false && !server.use_fallback) {
+      setSubtitleStatusReason('unavailable');
+      return null;
+    }
+  }
+
+  if (prefs.CLIENT_FALLBACK_ENABLED === false) {
+    setSubtitleStatusReason('unavailable');
+    return null;
+  }
+
+  if (normalized.length > 0 && normalized.length <= 120) {
+    try {
+      const translated = [];
+      for (const seg of normalized) {
+        const text = await translateText(seg.text, targetLang, 'en');
+        translated.push({
+          id: seg.id,
+          start: seg.start,
+          end: seg.end,
+          text: text || seg.text,
+        });
+      }
+      subtitlesAreTranslated = true;
+      setSubtitleStatusReason(null);
+      if (cacheId) queueSubtitleCacheSave(cacheId, targetLang, translated, true);
+      uploadClientCaptionTranslation(
+        source,
+        sourceId,
+        'en',
+        targetLang,
+        translated,
+        lastResolvedCaptionId,
+      ).catch(() => {});
+      return translated;
+    } catch (error) {
+      // fall through to line-by-line
+    }
+  }
+
+  subtitlesAreTranslated = false;
+  setSubtitleStatusReason(null);
+  if (cacheId) queueSubtitleCacheSave(cacheId, targetLang, normalized, false);
+  return normalized;
+}
+
+
 async function proxyFetch(endpoint, options = {}) {
   // console.log('[Content] Proxy fetch:', endpoint);
   // console.log('[Content] Method:', options?.method || 'GET');
@@ -485,7 +747,12 @@ function getSubtitleStatusMessage(reason) {
 }
 function applyTextDirection(element) {
   if (!element) return;
-  element.style.direction = isRtlLang(settings.Tolanguagevalue) ? 'rtl' : 'ltr';
+  const rtl = isRtlLang(settings.Tolanguagevalue);
+  element.style.direction = rtl ? 'rtl' : 'ltr';
+  element.style.unicodeBidi = 'plaintext';
+  element.style.textAlign = 'center';
+  element.style.fontFamily = '"Segoe UI", "Noto Naskh Arabic", "Noto Sans Arabic", "Arial", sans-serif';
+  element.setAttribute('lang', normalizeLang(settings.Tolanguagevalue || 'ckb') || 'ckb');
 }
 function getCurrentVideoSrc() {
   const video = (activeVideo && activeVideo.isConnected) ? activeVideo : document.querySelector('video');
@@ -2817,6 +3084,11 @@ async function fetchSubtitlesForHost(hostname) {
           }
         }
 
+        const laravelPreview = await applyLaravelCaptionsIfAvailable('frontendmasters', cacheId, cacheId);
+        if (laravelPreview && laravelPreview.length) {
+          return laravelPreview;
+        }
+
         vttUrl = vtt + '/captions.vtt';
         fetched = await GetpsVTT(vttUrl);
         if (fetched && fetched.length > 0 && cacheId) {
@@ -2836,6 +3108,11 @@ async function fetchSubtitlesForHost(hostname) {
             setSubtitleStatusReason(null);
             return cached.subtitles;
           }
+        }
+
+        const laravelCourse = await applyLaravelCaptionsIfAvailable('frontendmasters', cacheId, cacheId);
+        if (laravelCourse && laravelCourse.length) {
+          return laravelCourse;
         }
 
         if (context?.courseSlug && context?.pathname) {
@@ -2869,6 +3146,11 @@ async function fetchSubtitlesForHost(hostname) {
       return cached.subtitles;
     }
 
+    const laravelYoutube = await applyLaravelCaptionsIfAvailable('youtube', videoID, videoID);
+    if (laravelYoutube && laravelYoutube.length) {
+      return laravelYoutube;
+    }
+
     // Relying solely on CaptionFetcherOD is the most reliable option.
     try {
       const ODFetcher = getCaptionODFetcher();
@@ -2880,10 +3162,26 @@ async function fetchSubtitlesForHost(hostname) {
 
       if (ODResult.success && ODResult.captions?.length > 0) {
         console.log(`[CaptionOD] Loaded ${ODResult.captions.length} captions from: ${ODResult.source}`);
-        subtitlesAreTranslated = ODResult.isTranslated || ODResult.source?.includes('translated') || false;
-        // console.log(`[CaptionOD] subtitlesAreTranslated set to:`, subtitlesAreTranslated);
+        const alreadyTranslated = ODResult.isTranslated || ODResult.source?.includes('translated') || false;
+        if (alreadyTranslated) {
+          subtitlesAreTranslated = true;
+          setSubtitleStatusReason(null);
+          queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, ODResult.captions, true);
+          return ODResult.captions;
+        }
+        const ensured = await ensureServerOrFallbackTranslation(
+          'youtube',
+          videoID,
+          ODResult.captions,
+          videoID,
+          false,
+        );
+        if (ensured && ensured.length) {
+          return ensured;
+        }
+        subtitlesAreTranslated = false;
         setSubtitleStatusReason(null);
-        queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, ODResult.captions, subtitlesAreTranslated);
+        queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, ODResult.captions, false);
         return ODResult.captions;
       }
     } catch (optError) {
@@ -2998,6 +3296,11 @@ async function fetchSubtitlesForHost(hostname) {
           }
         }
 
+        const laravelUdemyPreview = await applyLaravelCaptionsIfAvailable('udemy', cacheId, cacheId);
+        if (laravelUdemyPreview && laravelUdemyPreview.length) {
+          return laravelUdemyPreview;
+        }
+
         const PreviewData = await getUdemyPreview(courseId, previewVideoId)
         const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page
         const titleElementb = currentPreviewBtn?.querySelector('div.ud-heading-sm');
@@ -3028,6 +3331,11 @@ async function fetchSubtitlesForHost(hostname) {
             setSubtitleStatusReason(null);
             return cached.subtitles;
           }
+        }
+
+        const laravelUdemy = await applyLaravelCaptionsIfAvailable('udemy', cacheId, cacheId);
+        if (laravelUdemy && laravelUdemy.length) {
+          return laravelUdemy;
         }
 
         const vttUrl = await getUdemySubtitles(courseId, lectureId);
@@ -5690,11 +5998,32 @@ async function fetchImageModelsForProvider(providerId, settingsToUse) {
 
 
 
+async function fetchLaravelModels() {
+  try {
+    const response = await sendBackgroundMessage({ type: 'API_MODELS' }, 8000);
+    if (!response || !response.success) return [];
+    const models = [];
+    (response.models || []).forEach((item) => {
+      if (typeof item === 'string' && item) models.push(item);
+      else if (item && item.id) models.push(item.id);
+    });
+    return dedupeList(models);
+  } catch (error) {
+    console.warn('[AI] Laravel models failed:', error.message);
+    return [];
+  }
+}
+
 async function fetchModelsForProvider(providerId, settingsToUse) {
   if (providerId === AI_PROVIDER_AUTO) {
     const providerIds = ['pollinations', 'g4f'];
     if (settingsToUse.apiKey) providerIds.push('openai');
     if (settingsToUse.baseUrl) providerIds.push('custom');
+    const laravelModels = await fetchLaravelModels();
+    if (laravelModels.length) {
+      aiState.modelsByProvider.laravel = laravelModels;
+      return laravelModels;
+    }
     const results = await Promise.allSettled(providerIds.map((id) => fetchModelsForProvider(id, settingsToUse)));
     providerIds.forEach((id, index) => {
       aiState.modelsByProvider[id] = results[index].status === 'fulfilled' ? results[index].value || [] : [];
@@ -5867,6 +6196,20 @@ async function callProviderWithModels(providerId, payload, settingsToUse, modelC
 }
 
 async function callAiWithFallback(payload, settingsToUse) {
+  try {
+    const laravel = await sendBackgroundMessage({
+      type: 'API_CHAT',
+      messages: payload.messages,
+      provider: settingsToUse.provider && settingsToUse.provider !== AI_PROVIDER_AUTO ? settingsToUse.provider : undefined,
+      model: settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO ? settingsToUse.model : undefined,
+    }, 60000);
+    if (laravel && laravel.success && laravel.content) {
+      return String(laravel.content).trim();
+    }
+  } catch (error) {
+    console.warn('[AI] Laravel chat failed, falling back:', error.message);
+  }
+
   const providerId = settingsToUse.provider;
   const modelLocked = settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO;
 
