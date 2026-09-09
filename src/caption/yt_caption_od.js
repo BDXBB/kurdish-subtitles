@@ -277,264 +277,82 @@ class YouTubeCaptionOD {
         return btoa(String.fromCharCode(...outerParts));
     }
 
-    /**
-     * Use InnerTube API (youtubei/v1/get_transcript)
-     * Uses ANDROID client to bypass poToken issue
-     */
-    async tryInnerTubeAPI(videoId, options = {}) {
+    getYoutubeHelpers() {
+        return (typeof globalThis !== 'undefined' && globalThis.KurdishYoutubeCaptions)
+            ? globalThis.KurdishYoutubeCaptions
+            : null;
+    }
+
+    getInnertubeApiKey() {
         try {
-
-            // Get visitorData from the page
-            let visitorData = '';
-            try {
-                const match = document.documentElement.innerHTML.match(/"visitorData":"([^"]+)"/);
-                visitorData = match?.[1] || '';
-            } catch (e) { }
-
-            if (!visitorData) {
-                return { success: false, error: 'No visitorData' };
+            if (typeof ytcfg !== 'undefined' && ytcfg.get) {
+                const key = ytcfg.get('INNERTUBE_API_KEY');
+                if (key) return key;
             }
+        } catch (e) { }
+        return 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
+    }
 
-            const lang = options.translationLanguage || 'en';
-            const params = this.buildInnerTubeParams(videoId, lang);
-
-            const payload = JSON.stringify({
-                context: {
-                    client: {
-                        hl: lang,
-                        gl: 'US',
-                        clientName: 'IOS',
-                        clientVersion: '19.29.1',
-                        visitorData: visitorData
-                    }
-                },
-                params: params
-            });
-
-            const response = await fetch('https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 11) gzip',
-                    'Origin': 'https://www.youtube.com'
-                },
-                body: payload
-            });
-
-            if (!response.ok) {
-                return { success: false, error: `HTTP ${response.status}` };
-            }
-
-            const data = await response.json();
-
-            // Check for API-level errors
-            if (data.error) {
-                return { success: false, error: data.error.message || 'API error' };
-            }
-
-            // Extract transcript segments - handle both WEB and ANDROID response formats
-            const webSegments = data?.actions?.[0]?.updateEngagementPanelAction?.content
-                ?.transcriptRenderer?.content?.transcriptSearchPanelRenderer?.body
-                ?.transcriptSegmentListRenderer?.initialSegments;
-
-            const androidSegments = data?.actions?.[0]?.elementsCommand?.transformEntityCommand
-                ?.arguments?.transformTranscriptSegmentListArguments?.overwrite?.initialSegments;
-
-            const segments = webSegments || androidSegments || [];
-
-            if (segments.length === 0) {
-                return { success: false, error: 'No transcript available' };
-            }
-
-            // Convert to caption format
-            const captions = segments
-                .filter(seg => seg?.transcriptSegmentRenderer)
-                .map(seg => {
-                    const renderer = seg.transcriptSegmentRenderer;
-
-                    // Handle both WEB format (snippet.runs) and ANDROID format (snippet.elementsAttributedString)
-                    const webText = renderer?.snippet?.runs?.map(r => r.text || '').join('');
-                    const androidText = renderer?.snippet?.elementsAttributedString?.content;
-                    const text = webText || androidText || '';
-
-                    const startMs = parseInt(renderer?.startMs || '0', 10);
-                    const endMs = parseInt(renderer?.endMs || '0', 10);
-
+    getInnertubeWebContext() {
+        try {
+            if (typeof ytcfg !== 'undefined' && ytcfg.get) {
+                const ctx = ytcfg.get('INNERTUBE_CONTEXT');
+                if (ctx && ctx.client) {
                     return {
-                        text: text,
-                        start: startMs / 1000,
-                        dur: (endMs - startMs) / 1000
+                        client: {
+                            ...ctx.client,
+                            hl: 'en',
+                            gl: ctx.client.gl || 'US',
+                        },
+                        user: ctx.user || { enableSafetyMode: false },
+                        request: ctx.request || { useSsl: true },
                     };
-                })
-                .filter(line => line.text.length > 0);
-
-            if (captions.length === 0) {
-                return { success: false, error: 'No valid captions extracted' };
+                }
             }
+        } catch (e) { }
+        return {
+            client: {
+                clientName: 'WEB',
+                clientVersion: '2.20250222.10.00',
+                hl: 'en',
+                gl: 'US',
+            },
+            user: { enableSafetyMode: false },
+            request: { useSsl: true },
+        };
+    }
 
-            return {
-                success: true,
-                source: 'innertube_api',
-                captions: captions,
-                videoId: videoId
-            };
-
-        } catch (error) {
-            return { success: false, error: error.message };
-        }
+    sourceTrackPreferredCodes(options = {}) {
+        const codes = [];
+        if (options.languageCode) codes.push(options.languageCode);
+        codes.push('en');
+        return codes;
     }
 
     /**
-        * Uses the player API to retrieve video data
-        * Attempts to fetch subtitles directly using &tlang=, or translates manually
-    */
+     * Legacy InnerTube get_transcript entry point.
+     * Isolated-world POSTs return HTTP 400; acquisition uses page tracks instead.
+     */
+    async tryInnerTubeAPI(videoId, options = {}) {
+        return {
+            success: false,
+            error: 'get_transcript disabled (isolated-world HTTP 400)',
+            status: 400,
+            videoId,
+        };
+    }
+
+    /**
+     * Legacy youtubei/v1/player entry point.
+     * Isolated-world POSTs return HTTP 400; acquisition uses page tracks instead.
+     */
     async tryPlayerAPI(videoId, options = {}) {
-        try {
-
-            // ectract visitorData from the page
-            let visitorData = '';
-            try {
-                const html = document.documentElement.innerHTML;
-                const vdMatch = html.match(/"visitorData":"([^"]+)"/);
-                visitorData = vdMatch?.[1] || '';
-            } catch (e) { }
-
-            const payload = JSON.stringify({
-                videoId: videoId,
-                context: {
-                    client: {
-                        clientName: 'IOS',
-                        clientVersion: '19.29.1',
-                        hl: options.translationLanguage || 'en',
-                        gl: 'US',
-                        visitorData: visitorData
-                    }
-                }
-            });
-
-            const apiKey = 'AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8';
-            const primaryUrl = `https://www.youtube.com/youtubei/v1/player?key=${apiKey}&prettyPrint=false`;
-            const fallbackUrl = `https://youtubei.googleapis.com/youtubei/v1/player?key=${apiKey}&prettyPrint=false`;
-
-            let response = await fetch(primaryUrl, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Origin': 'https://www.youtube.com'
-                },
-                body: payload
-            });
-
-            // If the first request fails, try the fallback URL with the same payload
-            if (!response.ok) {
-                response = await fetch(fallbackUrl, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Origin': 'https://www.youtube.com'
-                    },
-                    body: payload
-                });
-            }
-
-            // If it still fails, try the Android payload
-            if (!response.ok) {
-
-                const fallbackPayload = JSON.stringify({
-                    videoId: videoId,
-                    context: {
-                        client: {
-                            clientName: 'ANDROID',
-                            clientVersion: '19.29.37',
-                            androidSdkVersion: 30,
-                            hl: options.translationLanguage || 'en',
-                            gl: 'US',
-                            visitorData: visitorData
-                        }
-                    }
-                });
-
-                response = await fetch(primaryUrl, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 11) gzip',
-                        'Origin': 'https://www.youtube.com'
-                    },
-                    body: fallbackPayload
-                });
-
-                if (!response.ok) {
-                    response = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'User-Agent': 'com.google.android.youtube/19.29.37 (Linux; U; Android 11) gzip',
-                            'Origin': 'https://www.youtube.com'
-                        },
-                        body: fallbackPayload
-                    });
-                }
-            }
-
-            if (!response.ok) {
-                return { success: false, error: `HTTP ${response.status}` };
-            }
-
-            const data = await response.json();
-
-            if (data.error) {
-                return { success: false, error: data.error.message || 'API error' };
-            }
-
-            // extract caption tracks from possible paths
-            let captionTracks = data?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-
-            // if not found, try alternative path
-            if (!captionTracks || captionTracks.length === 0) {
-                captionTracks = data?.captions?.captionTracks;
-            }
-
-            if (!captionTracks || captionTracks.length === 0) {
-                return { success: false, error: 'No caption tracks in player response' };
-            }
-
-            // first track (usually English)
-            const baseUrl = captionTracks[0]?.baseUrl;
-            if (!baseUrl) {
-                return { success: false, error: 'No baseUrl in caption track' };
-            }
-
-            const preferredLang = options.translationLanguage || 'en';
-
-            // use the baseUrl from the first track and add &tlang= if preferred language is not English
-            if (preferredLang && preferredLang !== 'en') {
-                const translatedUrl = baseUrl + '&tlang=' + preferredLang;
-
-                const translatedResult = await this.fetchCaptionFromBaseUrl(translatedUrl, videoId, true);
-                if (translatedResult.success && translatedResult.captions.length > 0) {
-                    return translatedResult;
-                }
-            }
-
-            // Bring the original text and translate it manually
-            const sourceResult = await this.fetchCaptionFromBaseUrl(baseUrl, videoId);
-
-            if (!sourceResult.success || sourceResult.captions.length === 0) {
-                return { success: false, error: 'Failed to fetch source captions' };
-            }
-
-            // If the required language is English, we will return directly
-            if (preferredLang === 'en') {
-                return sourceResult;
-            }
-
-            // Manual translation
-            return await this.translateCaptions(sourceResult.captions, preferredLang, videoId);
-
-        } catch (error) {
-            return { success: false, error: error.message };
-        }
+        return {
+            success: false,
+            error: 'player API disabled (isolated-world HTTP 400)',
+            status: 400,
+            videoId,
+        };
     }
 
     /**
@@ -616,35 +434,29 @@ class YouTubeCaptionOD {
      */
     async fetchCaptionFromBaseUrl(baseUrl, videoId, isTranslated = false) {
         try {
-            // Add tlang for translation if it exists
-            let url = baseUrl;
+            const helpers = this.getYoutubeHelpers();
+            let url = helpers?.stripTlang ? helpers.stripTlang(baseUrl) : baseUrl;
+            if (!url) {
+                return { success: false, error: 'Empty caption URL' };
+            }
 
-            const response = await fetch(url, {
-                credentials: 'include',
-                redirect: 'follow'
-            });
-
+            const response = await fetch(url, { credentials: 'include', redirect: 'follow' });
+            if (response.status === 429) {
+                return { success: false, error: 'HTTP 429', status: 429 };
+            }
             if (!response.ok) {
-                return { success: false, error: `HTTP ${response.status}` };
+                return { success: false, error: `HTTP ${response.status}`, status: response.status };
             }
 
             const text = await response.text();
-
-            if (!text || text.length < 10) {
-                return { success: false, error: 'Empty response' };
-            }
-
-            // Set the format
-            const format = text.trim().startsWith('{') ? 'json' :
-                text.includes('<?xml') ? 'xml' : 'vtt';
-
+            const format = this.detectFormat(text);
             const parsed = this.parseCaptionData(text, format);
 
             if (parsed && parsed.length > 0) {
                 return {
                     success: true,
                     source: isTranslated ? 'caption_baseurl_translated' : 'caption_baseurl',
-                    isTranslated: isTranslated,
+                    isTranslated: false,
                     captions: parsed,
                     videoId: videoId
                 };
@@ -667,8 +479,12 @@ class YouTubeCaptionOD {
             return { success: false, error: 'No video ID' };
         }
 
-        const targetLang = options.translationLanguage || 'en';
-        const cacheKey = `${videoId}_${targetLang}`;
+        const helpers = this.getYoutubeHelpers();
+        const acquisitionOptions = {
+            ...options,
+            translationLanguage: undefined,
+        };
+        const cacheKey = `${videoId}_source`;
         const timeoutMs = Number.isFinite(options.timeout) ? options.timeout : 5000;
 
         if (this.cache.has(cacheKey) && !options.force) {
@@ -677,38 +493,48 @@ class YouTubeCaptionOD {
 
         const methods = [];
 
-        // 1. ytInitialPlayerResponse (fast path)
-        const fallbackResult = await this.tryFallbackMethods(videoId, options);
+        // Prefer page-sourced tracks (MAIN-world injector) over InnerTube POSTs from the
+        // isolated world, which often get HTTP 400 with stale/mismatched client context.
+        const injectorResult = await this.tryInjectorFallback(videoId, acquisitionOptions);
+        if (injectorResult.success) {
+            this.cache.set(cacheKey, injectorResult);
+            return injectorResult;
+        }
+        methods.push('injector.js: ' + injectorResult.error);
+        if (helpers?.isRateLimited?.(injectorResult.status)) {
+            return {
+                success: false,
+                error: 'Rate limited acquiring source captions',
+                details: methods,
+                status: 429,
+                videoId,
+            };
+        }
+
+        const fallbackResult = await this.tryFallbackMethods(videoId, acquisitionOptions);
         if (fallbackResult.success) {
             this.cache.set(cacheKey, fallbackResult);
             return fallbackResult;
         }
         methods.push('ytInitialPlayerResponse: ' + fallbackResult.error);
-
-        // 2. Player API
-        const playerResult = await this.tryPlayerAPI(videoId, options);
-        if (playerResult.success) {
-            this.cache.set(cacheKey, playerResult);
-            return playerResult;
+        if (helpers?.isRateLimited?.(fallbackResult.status)) {
+            return {
+                success: false,
+                error: 'Rate limited acquiring source captions',
+                details: methods,
+                status: 429,
+                videoId,
+            };
         }
-        methods.push('Player API: ' + playerResult.error);
 
-        // 3. InnerTube API (get_transcript)
-        const innerTubeResult = await this.tryInnerTubeAPI(videoId, options);
-        if (innerTubeResult.success) {
-            this.cache.set(cacheKey, innerTubeResult);
-            return innerTubeResult;
-        }
-        methods.push('InnerTube API: ' + innerTubeResult.error);
-
-        // 4. Waiting for captured api/timedtext
-        const timedTextData = await this.waitForCaptionData(timeoutMs);
+        const timedTextData = await this.waitForCaptionData(Math.min(timeoutMs, 2000));
         if (timedTextData) {
             const parsed = this.parseCaptionData(timedTextData.text, timedTextData.format);
             if (parsed && parsed.length > 0) {
                 const result = {
                     success: true,
                     source: 'api_timedtext_captured',
+                    isTranslated: false,
                     captions: parsed,
                     videoId: videoId
                 };
@@ -718,26 +544,25 @@ class YouTubeCaptionOD {
         }
         methods.push('Captured timedtext: no data');
 
-        // 5. Direct attempt from api/timedtext
-        const directResult = await this.tryDirectTimedText(videoId, options);
+        const directResult = await this.tryDirectTimedText(videoId, acquisitionOptions);
         if (directResult.success) {
             this.cache.set(cacheKey, directResult);
             return directResult;
         }
         methods.push('Direct timedtext: ' + directResult.error);
 
-        // 6. injector.js
-        const injectorResult = await this.tryInjectorFallback(videoId, options);
-        if (injectorResult.success) {
-            this.cache.set(cacheKey, injectorResult);
-            return injectorResult;
-        }
-        methods.push('injector.js: ' + injectorResult.error);
+        // Do NOT POST youtubei/v1/player or get_transcript from the isolated world.
+        // ytcfg / live WEB context lives in the MAIN world; hardcoded client versions get HTTP 400,
+        // and cascading to the googleapis youtubei player host (legacy) compounded the failure.
+        // Page-sourced tracks + timedtext capture are the supported acquisition path.
+        methods.push('Player API: skipped (unstable without live MAIN-world ytcfg)');
+        methods.push('InnerTube API: skipped (unstable without live MAIN-world ytcfg)');
 
         return {
             success: false,
             error: 'All methods failed',
             details: methods,
+            status: injectorResult.status || fallbackResult.status || directResult.status,
             videoId: videoId
         };
     }
@@ -871,14 +696,15 @@ class YouTubeCaptionOD {
                 }
 
                 if (selectedTrack?.baseUrl) {
-                    // Build URL with tlang if necessary
-                    let url = selectedTrack.baseUrl;
-                    if (options.translationLanguage && !url.includes('tlang=')) {
-                        url += (url.includes('?') ? '&' : '?') + `tlang=${options.translationLanguage}`;
-                    }
-                    // Do not add fmt=json3 - use URL as is
+                    const helpers = this.getYoutubeHelpers();
+                    let url = helpers?.stripTlang
+                        ? helpers.stripTlang(selectedTrack.baseUrl)
+                        : selectedTrack.baseUrl;
 
                     const response = await fetch(url, { credentials: 'include', redirect: 'follow' });
+                    if (response.status === 429) {
+                        return { success: false, error: 'HTTP 429', status: 429 };
+                    }
                     if (response.status === 200) {
                         const text = await response.text();
                         const parsed = this.parseCaptionData(text, this.detectFormat(text));
@@ -886,6 +712,7 @@ class YouTubeCaptionOD {
                             return {
                                 success: true,
                                 source: 'ytInitialPlayerResponse',
+                                isTranslated: false,
                                 captions: parsed,
                                 videoId: videoId
                             };
@@ -1130,31 +957,52 @@ class YouTubeCaptionOD {
         }
 
         // Choose the best track
-        let track = data.captionTracks[0];
-        if (options.languageCode) {
+        const helpers = this.getYoutubeHelpers();
+        let track = helpers?.pickSourceCaptionTrack
+            ? helpers.pickSourceCaptionTrack(data.captionTracks, this.sourceTrackPreferredCodes(options))
+            : data.captionTracks[0];
+        if (!track && options.languageCode) {
             const preferred = data.captionTracks.find(t =>
                 t.languageCode === options.languageCode ||
                 t.languageCode?.startsWith(options.languageCode + '-')
             );
             if (preferred) track = preferred;
         }
+        if (!track) track = data.captionTracks[0];
 
         if (!track?.baseUrl) {
             return { success: false, error: 'No track URL' };
         }
 
-        // Build URL with translation if needed
-        let url = track.baseUrl;
-        if (options.translationLanguage && !url.includes('tlang=')) {
-            url += (url.includes('?') ? '&' : '?') + `tlang=${options.translationLanguage}`;
-        }
+        // Build source caption URL only (never YouTube tlang machine translation)
+        let url = helpers?.stripTlang ? helpers.stripTlang(track.baseUrl) : track.baseUrl;
         if (!url.includes('fmt=')) {
             url += (url.includes('?') ? '&' : '?') + 'fmt=json3';
         }
 
+        const pageFetch = await this.fetchTimedtextFromMainWorld(url);
+        if (pageFetch.status === 429) {
+            return { success: false, error: 'HTTP 429', status: 429 };
+        }
+        if (pageFetch.ok && pageFetch.text) {
+            const parsed = this.parseCaptionData(pageFetch.text, this.detectFormat(pageFetch.text));
+            if (parsed && parsed.length > 0) {
+                return {
+                    success: true,
+                    source: 'injector_ytInitialPlayerResponse',
+                    isTranslated: false,
+                    captions: parsed,
+                    videoId: videoId
+                };
+            }
+        }
+
         const response = await fetch(url, { credentials: 'include', redirect: 'follow' });
+        if (response.status === 429) {
+            return { success: false, error: 'HTTP 429', status: 429 };
+        }
         if (response.status !== 200) {
-            return { success: false, error: `HTTP ${response.status}` };
+            return { success: false, error: `HTTP ${response.status}`, status: response.status };
         }
 
         const text = await response.text();
@@ -1164,12 +1012,38 @@ class YouTubeCaptionOD {
             return {
                 success: true,
                 source: 'injector_ytInitialPlayerResponse',
+                isTranslated: false,
                 captions: parsed,
                 videoId: videoId
             };
         }
 
         return { success: false, error: 'No captions from injector' };
+    }
+
+    fetchTimedtextFromMainWorld(url, timeoutMs = 4000) {
+        return new Promise((resolve) => {
+            const requestId = `od_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const timer = setTimeout(() => {
+                window.removeEventListener('message', handler);
+                resolve({ ok: false, status: 0, text: '' });
+            }, timeoutMs);
+            const handler = (event) => {
+                if (event.source !== window) return;
+                if (event.data?.type !== 'KCFS_TIMEDTEXT_FETCH_RESPONSE') return;
+                if (event.data.requestId !== requestId) return;
+                clearTimeout(timer);
+                window.removeEventListener('message', handler);
+                resolve({
+                    ok: !!event.data.ok,
+                    status: event.data.status || 0,
+                    text: event.data.text || '',
+                    blocked: !!event.data.blocked,
+                });
+            };
+            window.addEventListener('message', handler);
+            window.postMessage({ type: 'KCFS_TIMEDTEXT_FETCH', requestId, url }, '*');
+        });
     }
 
     /**

@@ -92,6 +92,72 @@ migrateStorageSchema()
   .then(() => bootstrapPlatform())
   .catch(() => {});
 
+const ISOLATED_CONTENT_SCRIPTS = [
+  'src/platform/caption-flow.js',
+  'src/platform/youtube-captions.js',
+  'src/caption/yt_caption_fe.js',
+  'src/caption/yt_caption_od.js',
+  'src/content.js',
+];
+
+const YOUTUBE_MAIN_SCRIPTS = ['src/caption/yt_timedtext.js'];
+
+function isSupportedHostUrl(url) {
+  try {
+    const host = new URL(url).hostname;
+    return (
+      host.includes('youtube.com') ||
+      host.includes('frontendmasters.com') ||
+      host.includes('udemy.com')
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function ensureHostContentScripts(tabId, url) {
+  if (!tabId || !isSupportedHostUrl(url)) {
+    return { injected: false, skipped: true };
+  }
+  try {
+    const probe = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => ({
+        hasContent: typeof globalThis.fetchSubtitlesForHost === 'function',
+        hasOd: !!globalThis.__kcfsCaptionODInstance,
+      }),
+    });
+    const state = probe?.[0]?.result;
+    if (state?.hasContent) {
+      return { injected: false, already: true };
+    }
+
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ISOLATED_CONTENT_SCRIPTS,
+    });
+
+    if (String(url).includes('youtube.com')) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        world: 'MAIN',
+        files: YOUTUBE_MAIN_SCRIPTS,
+      });
+    }
+    return { injected: true };
+  } catch (error) {
+    console.warn('[KCFS] ensureHostContentScripts failed:', error && error.message ? error.message : error);
+    return { injected: false, error: String(error && error.message ? error.message : error) };
+  }
+}
+
+if (chrome.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (changeInfo.status !== 'complete' || !tab?.url) return;
+    ensureHostContentScripts(tabId, tab.url);
+  });
+}
+
 async function bootstrapPlatform() {
   try {
     await KurdishPlatform.ensureInstallation();
@@ -195,6 +261,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === 'AI_FETCH') {
     handleAiFetch(message.payload, sender).then(sendResponse).catch((error) => {
       sendResponse({ success: false, error: error.message || 'AI request failed' });
+    });
+    return true;
+  }
+
+  if (message.type === 'ENSURE_HOST_CONTENT_SCRIPTS') {
+    const tabId = message.tabId || sender?.tab?.id;
+    const url = message.url || sender?.tab?.url || '';
+    ensureHostContentScripts(tabId, url).then(sendResponse).catch((error) => {
+      sendResponse({ injected: false, error: error.message || 'ensure failed' });
     });
     return true;
   }

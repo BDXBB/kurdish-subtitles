@@ -190,6 +190,10 @@
     if (!forcedTlang || !url.includes(TIMEDTEXT_MARKER)) {
       return { url, rawUrl: url };
     }
+    // Machine-translation rewrite must be explicitly allowed; default is source captions only.
+    if (window.__kcfsAllowYoutubeMt !== true) {
+      return { url, rawUrl: url };
+    }
     try {
       const parsed = new URL(url, window.location.href);
       const current = parsed.searchParams.get('tlang');
@@ -363,7 +367,9 @@
     if (event.source !== window) return;
     if (!event.data) return;
     if (event.data.type === SET_TLANG_EVENT) {
-      forcedTlang = event.data.lang || '';
+      const allowMt = event.data.allowYoutubeMt === true;
+      window.__kcfsAllowYoutubeMt = allowMt;
+      forcedTlang = allowMt ? (event.data.lang || '') : '';
       window.__kcfsTimedtextForcedLang = forcedTlang;
       return;
     }

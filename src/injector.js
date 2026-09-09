@@ -26,9 +26,18 @@
     // ectract data from ytInitialPlayerResponse
     function extractPlayerResponse() {
         try {
-            if (window.ytInitialPlayerResponse) {
-                const response = window.ytInitialPlayerResponse;
+            let response = window.ytInitialPlayerResponse;
+            try {
+                const player = document.querySelector('#movie_player');
+                if (player?.getPlayerResponse) {
+                    const live = player.getPlayerResponse();
+                    if (live?.videoDetails?.videoId) {
+                        response = live;
+                    }
+                }
+            } catch (e) { }
 
+            if (response) {
                 // extract caption info
                 const captionTracks = response.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
                 const translationLanguages = response.captions?.playerCaptionsTracklistRenderer?.translationLanguages || [];
@@ -52,7 +61,15 @@
                     videoId: response.videoDetails?.videoId,
                     title: response.videoDetails?.title,
                     captionTracks: captionTracks.map(track => ({
-                        baseUrl: track.baseUrl,
+                        baseUrl: (function (url) {
+                            try {
+                                const parsed = new URL(url, 'https://www.youtube.com');
+                                parsed.searchParams.delete('tlang');
+                                return parsed.toString();
+                            } catch (e) {
+                                return String(url || '').replace(/([?&])tlang=[^&]*/g, '$1').replace(/[?&]$/, '');
+                            }
+                        })(track.baseUrl),
                         languageCode: track.languageCode,
                         name: track.name?.simpleText || track.name?.runs?.[0]?.text,
                         kind: track.kind,

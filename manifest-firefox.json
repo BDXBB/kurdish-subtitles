@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Kurdish Subtitles",
-  "version": "2.3.1",
+  "version": "2.3.2",
   "description": "Translate video subtitles into Central Kurdish (Sorani) and more languages",
   "homepage_url": "https://github.com/BDXBB/kurdish-subtitles",
   "browser_specific_settings": {
@@ -63,6 +63,7 @@
       ],
       "js": [
         "src/platform/caption-flow.js",
+        "src/platform/youtube-captions.js",
         "src/caption/yt_caption_fe.js",
         "src/caption/yt_caption_od.js",
         "src/content.js"
@@ -90,4 +91,4 @@
     "src/caption/yt_timedtext.js"
   ]
 }
-
+

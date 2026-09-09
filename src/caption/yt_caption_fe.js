@@ -102,7 +102,13 @@ class YouTubeCaptionFetcher {
                 params.append('fmt', options.format);
             }
             
-            if (options.translationLanguage) {
+            const helpers = (typeof globalThis !== 'undefined' && globalThis.KurdishYoutubeCaptions)
+                ? globalThis.KurdishYoutubeCaptions
+                : null;
+            if (
+                options.translationLanguage &&
+                helpers?.shouldRequestYoutubeMachineTranslation?.() === true
+            ) {
                 params.append('tlang', options.translationLanguage);
             }
             

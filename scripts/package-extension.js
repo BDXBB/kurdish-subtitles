@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const VERSION = '2.3.1';
+const VERSION = '2.3.2';
 
 const INCLUDE = [
   'manifest.json',
@@ -20,6 +20,7 @@ const INCLUDE = [
   'src/platform/hmac.js',
   'src/platform/api.js',
   'src/platform/caption-flow.js',
+  'src/platform/youtube-captions.js',
   'src/caption/yt_caption_fe.js',
   'src/caption/yt_caption_od.js',
   'src/caption/yt_caption.js',

@@ -1450,7 +1450,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     resetPersistentTranslationCache();
     applyTextDirection(document.getElementById("ckb-subtitle"));
     if (window.location.hostname.includes('youtube.com')) {
-      setTimedtextForcedLanguage(settings.Tolanguagevalue);
+      // Never force YouTube MT (tlang); CKB comes from server AI / client fallback.
+      setTimedtextForcedLanguage('');
       // Hide original YouTube subtitles when changing language
       setNativeYouTubeCaptionsHidden(true);
       // We don't need to press the CC button - Player API works directly
@@ -1562,14 +1563,21 @@ function reloadYouTubeSubtitles(delayMs = 800) {
 }
 
 function setTimedtextForcedLanguage(lang) {
-  const normalized = normalizeLang(lang);
+  // Production architecture: never force YouTube machine translation (tlang).
+  // Caption acquisition stays source-only; CKB comes from server AI / client fallback.
+  const helpers = globalThis.KurdishYoutubeCaptions;
+  const allowYoutubeMt = helpers?.shouldRequestYoutubeMachineTranslation?.() === true;
+  const normalized = allowYoutubeMt ? normalizeLang(lang) : '';
+  const forced = normalized && normalized !== 'auto' ? normalized : '';
   try {
-    window.__kcfsTimedtextForcedLang = normalized && normalized !== 'auto' ? normalized : '';
+    window.__kcfsTimedtextForcedLang = forced;
+    window.__kcfsAllowYoutubeMt = allowYoutubeMt;
   } catch { }
   window.postMessage(
     {
       type: TIMEDTEXT_SET_TLANG,
-      lang: normalized && normalized !== 'auto' ? normalized : ''
+      lang: forced,
+      allowYoutubeMt: allowYoutubeMt
     },
     '*'
   );
@@ -1933,19 +1941,21 @@ function getCaptionTrackLabel(track) {
 }
 
 function selectBestTimedtextUrlFromTracks(captionTracks) {
+  const helpers = globalThis.KurdishYoutubeCaptions;
+  if (helpers?.selectBestSourceTimedtextUrl) {
+    return helpers.selectBestSourceTimedtextUrl(captionTracks) || '';
+  }
   if (!Array.isArray(captionTracks) || captionTracks.length === 0) return '';
   let bestUrl = '';
   let bestScore = -1;
   for (const track of captionTracks) {
-    const url = track?.baseUrl;
+    let url = track?.baseUrl;
     if (!url) continue;
-    // The URL must be Signatured
+    url = removeQueryParams(url, ['tlang']);
     if (!hasRequiredSignature(url)) continue;
     let score = 0;
-    // Preference is given to URLs signed with Tlang
-    if (url.includes('tlang=')) score += 5;
+    if (url.includes('tlang=')) score -= 20;
     if (url.includes('signature=')) score += 4;
-    // We avoid fmt=json3 because it causes problems
     if (!url.includes('fmt=json3')) score += 2;
     if (url.includes('pot=')) score += 1;
     if (url.includes('c=WEB')) score += 1;
@@ -2073,8 +2083,13 @@ async function fetchTimedtextViaPage(url, timeoutMs = 4000) {
   if (result.text && window.__kcfsTimedtextDebug) {
     // console.log('Timedtext response text (first 200 chars):', result.text.substring(0, 200));
   }
-  if (!result.text) return { subtitles: [], attempted: true };
-  return { subtitles: parseTimedtextResponse(result.text), attempted: true, fromCache: result.fromCache };
+  if (!result.text) return { subtitles: [], attempted: true, status: result.status };
+  return {
+    subtitles: parseTimedtextResponse(result.text),
+    attempted: true,
+    fromCache: result.fromCache,
+    status: result.status,
+  };
 }
 
 async function fetchTimedtextByUrl(url) {
@@ -2199,35 +2214,14 @@ async function getTimedtextSubtitles(videoId, targetLang, timeoutMs = 3000, capt
   const sourceLang = normalizeLang(getTimedtextParam(rawUrl || url, 'lang'));
   const desiredLang = normalizeLang(targetLang);
   const originalUrl = removeQueryParams(rawUrl || url, ['tlang']);
-
-  // If tlang already matches desired language, subtitles are already translated by YouTube
-  if (existingTlang && desiredLang && existingTlang === desiredLang) {
-    if (window.__kcfsTimedtextDebug) {
-      // console.log('Timedtext already has tlang matching target:', existingTlang);
-    }
-    // Use the URL as-is since it already has the correct tlang
-    let result = await fetchTimedtextViaPage(url);
-    if (result.subtitles.length > 0) {
-      return { subtitles: result.subtitles, isTranslated: true, sourceLang };
-    }
-    // Only fallback if not blocked and cache wasn't already used
-    if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
-      const fallback = await fetchTimedtextByUrl(url);
-      if (fallback.length > 0) {
-        return { subtitles: fallback, isTranslated: true, sourceLang };
-      }
-    }
-  }
+  const helpers = globalThis.KurdishYoutubeCaptions;
+  const allowYoutubeMt = helpers?.shouldRequestYoutubeMachineTranslation?.() === true;
 
   if (sourceLang && desiredLang && sourceLang === desiredLang) {
-    if (window.__kcfsTimedtextDebug) {
-      // console.log('Timedtext source matches target, using original URL:', originalUrl);
-    }
     let result = await fetchTimedtextViaPage(originalUrl);
     if (result.subtitles.length > 0) {
       return { subtitles: result.subtitles, isTranslated: true, sourceLang };
     }
-    // Only fallback if not blocked and cache wasn't already used
     if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
       const fallback = await fetchTimedtextByUrl(originalUrl);
       if (fallback.length > 0) {
@@ -2236,49 +2230,48 @@ async function getTimedtextSubtitles(videoId, targetLang, timeoutMs = 3000, capt
     }
   }
 
-  const tlangCandidates = [];
-  if (desiredLang && desiredLang !== 'auto') {
-    tlangCandidates.push(desiredLang);
-  } else if (existingTlang) {
-    tlangCandidates.push(existingTlang);
-  }
-
-  const tried = new Set();
-  for (const lang of tlangCandidates) {
-    const normalized = normalizeLang(lang);
-    if (!normalized || tried.has(normalized)) continue;
-    tried.add(normalized);
-    const translatedUrl = buildTlangUrl(rawUrl || url, normalized);
-    if (window.__kcfsTimedtextDebug) {
-      // console.log('Timedtext fetch (tlang):', translatedUrl);
-    }
-    let result = await fetchTimedtextViaPage(translatedUrl);
+  if (allowYoutubeMt && existingTlang && desiredLang && existingTlang === desiredLang) {
+    let result = await fetchTimedtextViaPage(url);
     if (result.subtitles.length > 0) {
       return { subtitles: result.subtitles, isTranslated: true, sourceLang };
     }
-    // Only fallback if not blocked and cache wasn't already used
-    if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
-      const fallback = await fetchTimedtextByUrl(translatedUrl);
-      if (fallback.length > 0) {
-        return { subtitles: fallback, isTranslated: true, sourceLang };
+  }
+
+  if (allowYoutubeMt) {
+    const tlangCandidates = [];
+    if (desiredLang && desiredLang !== 'auto') {
+      tlangCandidates.push(desiredLang);
+    } else if (existingTlang) {
+      tlangCandidates.push(existingTlang);
+    }
+
+    const tried = new Set();
+    for (const lang of tlangCandidates) {
+      const normalized = normalizeLang(lang);
+      if (!normalized || tried.has(normalized)) continue;
+      tried.add(normalized);
+      const translatedUrl = buildTlangUrl(rawUrl || url, normalized);
+      let result = await fetchTimedtextViaPage(translatedUrl);
+      if (result.subtitles.length > 0) {
+        return { subtitles: result.subtitles, isTranslated: true, sourceLang };
+      }
+      if (result.blocked || result.status === 429) {
+        break;
       }
     }
   }
 
-  if (window.__kcfsTimedtextDebug) {
-    // console.log('Timedtext fetch (original):', originalUrl);
-  }
   let result = await fetchTimedtextViaPage(originalUrl);
   if (result.subtitles.length > 0) {
     return { subtitles: result.subtitles, isTranslated: false, sourceLang };
   }
-  // Only fallback if not blocked and cache wasn't already used
   if (!result.blocked && !result.fromCache && !isTimedtextBlocked()) {
     const fallback = await fetchTimedtextByUrl(originalUrl);
     return { subtitles: fallback, isTranslated: false, sourceLang };
   }
   return { subtitles: [], isTranslated: false, sourceLang };
 }
+
 async function ensureYouTubeTranscriptApi() {
   if (globalThis.YouTubeTranscriptApiJS?.YouTubeTranscriptApi) {
     return globalThis.YouTubeTranscriptApiJS;
@@ -2301,8 +2294,10 @@ async function getYouTubeTranscriptApiSubtitles(videoId, targetLang) {
   }
 
   const preferredLangs = [];
+  const helpers = globalThis.KurdishYoutubeCaptions;
+  const allowYoutubeMt = helpers?.shouldRequestYoutubeMachineTranslation?.() === true;
   const normalizedTarget = normalizeLang(targetLang);
-  if (normalizedTarget && normalizedTarget !== 'auto') {
+  if (allowYoutubeMt && normalizedTarget && normalizedTarget !== 'auto') {
     preferredLangs.push(normalizedTarget);
   }
   const sourceLang = normalizeLang(settings.Fromlanguagevalue);
@@ -2331,7 +2326,13 @@ async function getYouTubeTranscriptApiSubtitles(videoId, targetLang) {
     return [];
   }
 
-  if (normalizedTarget && normalizedTarget !== 'auto' && transcript.languageCode !== normalizedTarget && transcript.isTranslatable) {
+  if (
+    allowYoutubeMt &&
+    normalizedTarget &&
+    normalizedTarget !== 'auto' &&
+    transcript.languageCode !== normalizedTarget &&
+    transcript.isTranslatable
+  ) {
     try {
       transcript = transcript.translate(normalizedTarget);
     } catch (error) {
@@ -2438,44 +2439,11 @@ function getSessionData() {
 }
 
 async function fetchInnertube(endpoint, data) {
-  const headers = {
-    'Content-Type': 'application/json',
-    'Accept': '*/*',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36',
-    'X-Youtube-Client-Version': WEB_CLIENT_VERSION,
-    'X-Youtube-Client-Name': '1',
-    'X-Goog-Visitor-Id': data.visitorData,
-    'Origin': 'https://www.youtube.com',
-    'Referer': 'https://www.youtube.com/',
-  };
-  const url = `${INNERTUBE_API_BASE}${endpoint}?key=${INNERTUBE_API_KEY}`;
-  const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(data) });
-  // console.log(response);
-  if (!response.ok) throw new Error(`Status Error ${response.status}`);
-  return response.json();
+  throw new Error(`InnerTube ${endpoint} disabled (isolated-world HTTP 400)`);
 }
 
 async function getVideoInfo(videoId) {
-  const sessionData = getSessionData();
-  const payload = {
-    ...sessionData,
-    videoId,
-    playbackContext: {
-      contentPlaybackContext: { vis: 0, splay: false, lactMilliseconds: '-1' },
-    },
-    racyCheckOk: true,
-    contentCheckOk: true,
-  };
-  const playerData = await fetchInnertube('/player', payload);
-
-  if (playerData?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
-    // console.log("LOGIN_REQUIRED status - trying next endpoint");
-    const nextPayload = { ...sessionData, videoId };
-    const nextData = await fetchInnertube('/next', nextPayload);
-    return [playerData, nextData];
-  } else {
-    return [playerData, null];
-  }
+  throw new Error('getVideoInfo disabled (isolated-world HTTP 400)');
 }
 
 function extractTextFromRuns(runs) {
@@ -2525,17 +2493,33 @@ async function getSubtitlesFromCaptions(videoId, playerData, lang = 'en') {
     return [];
   }
 
-  let subtitleTrack = captionTracks.find(track => {
-    const vssId = track.vssId || '';
-    return vssId.includes(`.${lang}`) || vssId.includes(`a.${lang}`);
-  }) || captionTracks[0];
+  const helpers = globalThis.KurdishYoutubeCaptions;
+  const subtitleTrack = helpers?.pickSourceCaptionTrack
+    ? helpers.pickSourceCaptionTrack(captionTracks, [lang, 'en'])
+    : (captionTracks.find(track => {
+      const vssId = track.vssId || '';
+      return vssId.includes(`.${lang}`) || vssId.includes(`a.${lang}`);
+    }) || captionTracks[0]);
 
   if (!subtitleTrack?.baseUrl) {
-    // console.log("No suitable caption track found");
     return [];
   }
 
-  const captionUrl = subtitleTrack.baseUrl;
+  let captionUrl = helpers?.stripTlang
+    ? helpers.stripTlang(subtitleTrack.baseUrl)
+    : removeQueryParams(subtitleTrack.baseUrl, ['tlang']);
+  if (!captionUrl.includes('fmt=')) {
+    captionUrl += (captionUrl.includes('?') ? '&' : '?') + 'fmt=json3';
+  }
+
+  const viaPage = await fetchTimedtextViaPage(captionUrl);
+  if (viaPage.subtitles && viaPage.subtitles.length > 0) {
+    return viaPage.subtitles;
+  }
+  if (viaPage.status === 429 || viaPage.blocked) {
+    markTimedtextBlocked(viaPage.blockedUntil);
+    throw new Error('Failed to fetch captions: 429');
+  }
 
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -2543,10 +2527,23 @@ async function getSubtitlesFromCaptions(videoId, playerData, lang = 'en') {
   };
 
   const response = await fetch(captionUrl, { headers, credentials: 'include' });
+  if (response.status === 429) {
+    markTimedtextBlocked();
+    throw new Error('Failed to fetch captions: 429');
+  }
   if (!response.ok) throw new Error(`Failed to fetch captions: ${response.status}`);
   const rawText = await response.text();
   const trimmed = rawText.trim();
   if (!trimmed) return [];
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const od = getCaptionODFetcher();
+      if (od?.parseCaptionData) {
+        const parsed = od.parseCaptionData(rawText, od.detectFormat?.(rawText) || 'json');
+        if (parsed && parsed.length) return parsed;
+      }
+    } catch { }
+  }
   if (trimmed.startsWith('WEBVTT')) {
     return PsTTV(rawText);
   }
@@ -2557,203 +2554,14 @@ async function getSubtitlesFromCaptions(videoId, playerData, lang = 'en') {
 }
 
 async function getTranscriptFromEngagementPanel(videoId, nextData) {
-
-  const panels = nextData?.engagementPanels;
-  if (!Array.isArray(panels)) {
-    console.warn(` No transcript engagement panels found`);
-    return [];
-  }
-
-  const transcriptPanel = panels.find(
-    (panel) =>
-      panel?.engagementPanelSectionListRenderer?.panelIdentifier ===
-      'engagement-panel-searchable-transcript'
-  );
-
-  if (!transcriptPanel) {
-    console.warn(` No transcript engagement panel found`);
-    return [];
-  }
-
-  // Extract continuation token for transcript
-  const content = transcriptPanel.engagementPanelSectionListRenderer?.content;
-
-  // Extract continuation token for transcript API
-
-  // Try multiple ways to find the continuation token
-  let continuationItem;
-  let token;
-
-  // Method 1: Direct continuationItemRenderer
-  continuationItem = content?.continuationItemRenderer;
-
-  // Check for different token/params structures
-  if (continuationItem?.continuationEndpoint?.continuationCommand?.token) {
-    token = continuationItem.continuationEndpoint.continuationCommand.token;
-    // console.log(` Found token via continuationCommand`);
-  } else if (
-    continuationItem?.continuationEndpoint?.getTranscriptEndpoint?.params
-  ) {
-    token = continuationItem.continuationEndpoint.getTranscriptEndpoint.params;
-    // console.log(` Found token via getTranscriptEndpoint`);
-  }
-
-  // Method 2: Inside sectionListRenderer
-  if (!token && content?.sectionListRenderer?.contents?.[0]) {
-    continuationItem =
-      content.sectionListRenderer.contents[0].continuationItemRenderer;
-    if (continuationItem?.continuationEndpoint?.continuationCommand?.token) {
-      token = continuationItem.continuationEndpoint.continuationCommand.token;
-    }
-  }
-
-  // Method 3: Look for transcriptRenderer with footer
-  if (!token && content?.sectionListRenderer?.contents) {
-    for (const item of content.sectionListRenderer.contents) {
-      if (item?.transcriptRenderer) {
-        // Look for footer with continuation
-        const footer = item.transcriptRenderer.footer;
-        if (
-          footer?.transcriptFooterRenderer?.languageMenu
-            ?.sortFilterSubMenuRenderer?.subMenuItems
-        ) {
-          // Find English or first available language
-          const menuItems =
-            footer.transcriptFooterRenderer.languageMenu
-              .sortFilterSubMenuRenderer.subMenuItems;
-          const englishItem =
-            menuItems.find(
-              (item) =>
-                item?.title?.toLowerCase().includes('english') ||
-                item?.selected === true
-            ) || menuItems[0];
-
-          if (englishItem?.continuation?.reloadContinuationData?.continuation) {
-            token =
-              englishItem.continuation.reloadContinuationData.continuation;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  if (!token) {
-    console.warn(` No continuation token found in transcript panel`);
-    return [];
-  }
-
-  // Call the get_transcript endpoint
-  const sessionData = getSessionData();
-  const transcriptPayload = {
-    ...sessionData,
-    params: token,
-  };
-
-  const transcriptResponse = await fetchInnertube(
-    '/get_transcript',
-    transcriptPayload
-  );
-
-  if (!transcriptResponse) {
-    throw new Error(
-      `Transcript API failed: ${transcriptResponse.status} ${transcriptResponse.statusText}`
-    );
-  }
-
-  // Parse transcript segments
-  const segments =
-    transcriptResponse?.actions?.[0]?.updateEngagementPanelAction?.content
-      ?.transcriptRenderer?.content?.transcriptSearchPanelRenderer?.body
-      ?.transcriptSegmentListRenderer?.initialSegments;
-
-  if (!segments || !Array.isArray(segments)) {
-    console.warn(` No transcript segments found`);
-    return [];
-  }
-
-  // Successfully parsing transcript segments
-
-  const subtitles = [];
-  let debugCount = 0;
-
-
-  for (const segment of segments) {
-    if (segment.transcriptSegmentRenderer) {
-      const renderer = segment.transcriptSegmentRenderer;
-
-      // Extract subtitle data
-
-      const startMs = parseFloat(renderer.startMs || '0');
-      const endMs = parseFloat(renderer.endMs || '0');
-
-      // Try different text extraction paths
-      let text = '';
-      if (renderer.snippet?.simpleText) {
-        text = renderer.snippet.simpleText;
-      } else if (renderer.snippet?.runs) {
-        text = renderer.snippet.runs.map((run) => run.text).join('');
-      } else if (renderer.snippet?.text) {
-        text = renderer.snippet.text;
-      }
-
-      if (text.trim()) {
-        subtitles.push({
-          start: (startMs / 1000),
-          end: (endMs / 1000),
-          text: decodeHtmlEntities(text),
-        });
-      }
-    }
-  }
-
-  return subtitles;
-
+  // Isolated-world InnerTube get_transcript POSTs return HTTP 400; do not call the network.
+  return [];
 }
 
-/// ///
-
-function findSubtitleIndexByTime(list, time, hintIndex) {
-  if (!Array.isArray(list) || list.length === 0) return -1;
-  if (Number.isInteger(hintIndex) && hintIndex >= 0 && hintIndex < list.length) {
-    let i = hintIndex;
-    let item = list[i];
-    if (item && time >= item.start && time <= item.end) return i;
-    if (item && time > item.end) {
-      while (i + 1 < list.length) {
-        const next = list[i + 1];
-        if (time < next.start) break;
-        i += 1;
-        if (time <= next.end) return i;
-      }
-    } else if (item && time < item.start) {
-      while (i - 1 >= 0) {
-        const prev = list[i - 1];
-        if (time > prev.end) break;
-        i -= 1;
-        if (time >= prev.start) return i;
-      }
-    }
-  }
-
-  let lo = 0;
-  let hi = list.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const item = list[mid];
-    if (!item) return -1;
-    if (time < item.start) {
-      hi = mid - 1;
-    } else if (time > item.end) {
-      lo = mid + 1;
-    } else {
-      return mid;
-    }
-  }
-  return -1;
-}
 
 async function getDynamicYouTubeSubtitles(videoID, lang = 'en', captionTracks = null) {
+  // Page-sourced caption tracks only. Do not POST youtubei/v1/player with a stale
+  // ANDROID/WEB InnerTube context (HTTP 400) or cascade after rate limits.
   if (Array.isArray(captionTracks) && captionTracks.length > 0) {
     try {
       return await getSubtitlesFromCaptionTracks(videoID, captionTracks, lang);
@@ -2762,38 +2570,15 @@ async function getDynamicYouTubeSubtitles(videoID, lang = 'en', captionTracks = 
       const msg = String(e || '').toLowerCase();
       if (msg.includes('429') || msg.includes('ipblocked') || msg.includes('too many requests')) {
         setSubtitleStatusReason('rateLimited');
+        markTimedtextBlocked();
       } else {
         setSubtitleStatusReason('network');
       }
+      return [];
     }
   }
-  try {
-    return await getYouTubeTranscriptApiSubtitles(videoID, lang);
-  } catch (e) {
-    console.warn(`YouTubeTranscriptApi failed, falling back to legacy: ${e}`);
-    const msg = String(e || '').toLowerCase();
-    if (msg.includes('429') || msg.includes('ipblocked') || msg.includes('too many requests')) {
-      setSubtitleStatusReason('rateLimited');
-    } else {
-      setSubtitleStatusReason('network');
-    }
-    try {
-      const [playerData, nextData] = await getVideoInfo(videoID);
-      if (nextData) {
-        return await getTranscriptFromEngagementPanel(videoID, nextData);
-      }
-      return await getSubtitlesFromCaptions(videoID, playerData, lang);
-    } catch (legacyError) {
-      console.warn(`Error getting subtitles: ${legacyError}`);
-      const legacyMsg = String(legacyError || '').toLowerCase();
-      if (legacyMsg.includes('429') || legacyMsg.includes('ipblocked') || legacyMsg.includes('too many requests')) {
-        setSubtitleStatusReason('rateLimited');
-      } else {
-        setSubtitleStatusReason('network');
-      }
-      throw legacyError;
-    }
-  }
+  setSubtitleStatusReason('noCaptions');
+  return [];
 }
 
 
@@ -2848,7 +2633,8 @@ async function getYouTubeSubtitles(videoID, targetLang, pathname) {
       );
       if (injectedResult && injectedResult.length > 0) return injectedResult;
     }
-    return getDynamicYouTubeSubtitles(videoID, targetLang);
+    // No page tracks — do not POST InnerTube with stale ANDROID/WEB context.
+    return [];
   }
   return new Promise(resolve => {
     const listener = event => {
@@ -3050,7 +2836,8 @@ function Run() {
       // reloadSubtitles(); // Disabled - We use the Player API
     }
     if (window.location.hostname.includes('youtube.com')) {
-      setTimedtextForcedLanguage(settings.translationEnabled ? settings.Tolanguagevalue : '');
+      // Acquisition stays source-only; never rewrite timedtext with tlang=ckb.
+      setTimedtextForcedLanguage('');
     }
 
     observeYouTubeCaptions();
@@ -3151,24 +2938,16 @@ async function fetchSubtitlesForHost(hostname) {
       return laravelYoutube;
     }
 
-    // Relying solely on CaptionFetcherOD is the most reliable option.
+    // Acquire SOURCE captions only. Translation is server AI / client fallback — never YouTube tlang.
     try {
       const ODFetcher = getCaptionODFetcher();
       const ODResult = await ODFetcher.getCaptions({
         languageCode: 'en',
-        translationLanguage: settings.Tolanguagevalue !== 'en' ? settings.Tolanguagevalue : undefined,
         timeout: 5000
       });
 
       if (ODResult.success && ODResult.captions?.length > 0) {
         console.log(`[CaptionOD] Loaded ${ODResult.captions.length} captions from: ${ODResult.source}`);
-        const alreadyTranslated = ODResult.isTranslated || ODResult.source?.includes('translated') || false;
-        if (alreadyTranslated) {
-          subtitlesAreTranslated = true;
-          setSubtitleStatusReason(null);
-          queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, ODResult.captions, true);
-          return ODResult.captions;
-        }
         const ensured = await ensureServerOrFallbackTranslation(
           'youtube',
           videoID,
@@ -3189,7 +2968,7 @@ async function fetchSubtitlesForHost(hostname) {
     }
 
     // Fallback attempts after OD fetch. Some may fail if signature-protected URLs are invalid.
-    const preferredCodes = getPreferredCaptionLanguageCodes(settings.Tolanguagevalue);
+    const preferredCodes = getPreferredCaptionLanguageCodes('en');
     const targetLang = normalizeLang(settings.Tolanguagevalue);
     let captionTracks = getYouTubeCaptionTracksFromWindow();
     if (!captionTracks) {
@@ -3199,56 +2978,84 @@ async function fetchSubtitlesForHost(hostname) {
     if (window.__kcfsTimedtextDebug) {
       const trackCount = Array.isArray(captionTracks) ? captionTracks.length : 0;
       const bestTrackUrl = selectBestTimedtextUrlFromTracks(captionTracks || []);
-      // // console.log('Caption tracks count:', trackCount);
-      // // console.log('Caption tracks best URL:', bestTrackUrl || 'none');
     }
     if (Array.isArray(captionTracks) && captionTracks.length > 0) {
-      const preferredTrack = preferredCodes.length > 0 ? findCaptionTrack(captionTracks, preferredCodes) : null;
+      const helpers = globalThis.KurdishYoutubeCaptions;
+      const preferredTrack = helpers?.pickSourceCaptionTrack
+        ? helpers.pickSourceCaptionTrack(captionTracks, preferredCodes)
+        : (preferredCodes.length > 0 ? findCaptionTrack(captionTracks, preferredCodes) : null);
       const fallbackTrack = preferredTrack || captionTracks[0];
       if (fallbackTrack) {
-        // Try &tlang= first when we don't have a matching track for the target language.
-        if (!preferredTrack && targetLang && targetLang !== 'en') {
-          const translatedUrl = buildTlangUrl(fallbackTrack.baseUrl, targetLang);
-          if (translatedUrl && translatedUrl !== fallbackTrack.baseUrl) {
-            const translatedResult = await fetchTimedtextViaPage(translatedUrl);
-            if (translatedResult.subtitles && translatedResult.subtitles.length > 0) {
-              subtitlesAreTranslated = true;
-              setSubtitleStatusReason(null);
-              queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, translatedResult.subtitles, subtitlesAreTranslated);
-              return translatedResult.subtitles;
-            }
+        const sourceUrl = helpers?.stripTlang
+          ? helpers.stripTlang(fallbackTrack.baseUrl)
+          : removeQueryParams(fallbackTrack.baseUrl, ['tlang']);
+        const sourceResult = await fetchTimedtextViaPage(sourceUrl);
+        if (sourceResult.subtitles && sourceResult.subtitles.length > 0) {
+          const ensured = await ensureServerOrFallbackTranslation(
+            'youtube',
+            videoID,
+            sourceResult.subtitles,
+            videoID,
+            false,
+          );
+          if (ensured && ensured.length) {
+            return ensured;
           }
-        }
-
-        fetched = await getSubtitlesFromCaptionTrack(videoID, fallbackTrack);
-        if (fetched && fetched.length > 0) {
-          subtitlesAreTranslated = !!preferredTrack;
+          subtitlesAreTranslated = false;
           setSubtitleStatusReason(null);
-          queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
-          return fetched;
+          queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, sourceResult.subtitles, false);
+          return sourceResult.subtitles;
+        }
+        if (sourceResult.status === 429 || sourceResult.blocked) {
+          markTimedtextBlocked(sourceResult.blockedUntil);
         }
       }
     }
 
-    const timedtextResult = await getTimedtextSubtitles(videoID, settings.Tolanguagevalue, 1500, captionTracks);
+    const timedtextResult = await getTimedtextSubtitles(videoID, 'en', 1500, captionTracks);
     fetched = timedtextResult.subtitles || [];
-    const sourceLang = normalizeLang(timedtextResult.sourceLang);
-    subtitlesAreTranslated = !!timedtextResult.isTranslated || (targetLang && sourceLang && targetLang === sourceLang);
-    if (!fetched || fetched.length === 0) {
+    if (fetched && fetched.length > 0) {
+      const ensured = await ensureServerOrFallbackTranslation(
+        'youtube',
+        videoID,
+        fetched,
+        videoID,
+        false,
+      );
+      if (ensured && ensured.length) {
+        return ensured;
+      }
       subtitlesAreTranslated = false;
+      setSubtitleStatusReason(null);
+      queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, false);
+      return fetched;
+    }
+
+    if ((!fetched || fetched.length === 0) && !isTimedtextBlocked()) {
       const preferredLang = normalizeLang(settings.Fromlanguagevalue);
       const requestedLang = preferredLang && preferredLang !== 'auto' ? preferredLang : 'en';
       fetched = await getYouTubeSubtitles(videoID, requestedLang, window.location.pathname);
       if ((!fetched || fetched.length === 0) && requestedLang !== 'auto') {
         fetched = await getYouTubeSubtitles(videoID, 'auto', window.location.pathname);
       }
+      if (fetched && fetched.length > 0) {
+        const ensured = await ensureServerOrFallbackTranslation(
+          'youtube',
+          videoID,
+          fetched,
+          videoID,
+          false,
+        );
+        if (ensured && ensured.length) {
+          return ensured;
+        }
+        subtitlesAreTranslated = false;
+        setSubtitleStatusReason(null);
+        queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, false);
+        return fetched;
+      }
     }
 
-    if (fetched && fetched.length > 0) {
-      setSubtitleStatusReason(null);
-      queueSubtitleCacheSave(videoID, settings.Tolanguagevalue, fetched, subtitlesAreTranslated);
-      return fetched;
-    }
     if (!subtitleStatusReason) {
       setSubtitleStatusReason('noCaptions');
     }
@@ -6605,6 +6412,14 @@ function resetStateForNewNavigation() {
   subtitles = null;
   subtitlesAreTranslated = false;
   timedtextState = { url: '', rawUrl: '', videoId: '', ts: 0, cachedText: null };
+  try {
+    const od = typeof window !== 'undefined' ? window.__kcfsCaptionODInstance : null;
+    if (od) {
+      if (od.cache?.clear) od.cache.clear();
+      od.captionData = null;
+      od.baseUrl = null;
+    }
+  } catch { }
 }
 
 function handleLocationChange() {
@@ -6651,7 +6466,8 @@ const observer = new MutationObserver((doc) => {
 });
 
 // Special monitoring of video changes on YouTube (SPA navigation)
-if (window.location.hostname.includes('youtube.com')) {
+if (window.location.hostname.includes('youtube.com') && !window.__kcfsYtSpaBound) {
+  window.__kcfsYtSpaBound = true;
   window.addEventListener('yt-navigate-finish', () => {
     handleLocationChange();
   });
@@ -6758,7 +6574,10 @@ function reloadSubtitles() {
 const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page
 const heading = currentPreviewBtn?.querySelector('div.ud-heading-sm') || document.body;
 
-observer.observe(heading, { childList: true, subtree: true });
+if (!window.__kcfsDomObserverBound) {
+  window.__kcfsDomObserverBound = true;
+  observer.observe(heading, { childList: true, subtree: true });
+}
 
 // Listen to reloadSubtitles messages from popup
 initAiPanel();
