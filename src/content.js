@@ -2558,6 +2558,47 @@ async function getTranscriptFromEngagementPanel(videoId, nextData) {
   return [];
 }
 
+/// ///
+
+function findSubtitleIndexByTime(list, time, hintIndex) {
+  if (!Array.isArray(list) || list.length === 0) return -1;
+  if (Number.isInteger(hintIndex) && hintIndex >= 0 && hintIndex < list.length) {
+    let i = hintIndex;
+    let item = list[i];
+    if (item && time >= item.start && time <= item.end) return i;
+    if (item && time > item.end) {
+      while (i + 1 < list.length) {
+        const next = list[i + 1];
+        if (time < next.start) break;
+        i += 1;
+        if (time <= next.end) return i;
+      }
+    } else if (item && time < item.start) {
+      while (i - 1 >= 0) {
+        const prev = list[i - 1];
+        if (time > prev.end) break;
+        i -= 1;
+        if (time >= prev.start) return i;
+      }
+    }
+  }
+
+  let lo = 0;
+  let hi = list.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const item = list[mid];
+    if (!item) return -1;
+    if (time < item.start) {
+      hi = mid - 1;
+    } else if (time > item.end) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
 
 async function getDynamicYouTubeSubtitles(videoID, lang = 'en', captionTracks = null) {
   // Page-sourced caption tracks only. Do not POST youtubei/v1/player with a stale
@@ -2757,6 +2798,10 @@ async function startTranslation(subtitles) {
 
   if (!video) {
     console.warn('[KCFS] No video element found');
+    return;
+  }
+  if (typeof findSubtitleIndexByTime !== 'function') {
+    console.error('[KCFS] findSubtitleIndexByTime missing; refusing to start subtitle interval');
     return;
   }
   activeVideo = video;

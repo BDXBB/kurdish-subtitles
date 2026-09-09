@@ -34,7 +34,7 @@ async function request(method, path, { secret, installationId, client, data, bad
 
 async function install(client) {
   const result = await request('POST', '/api/v1/installations', {
-    data: { client, app_version: '2.3.2', os_name: client === 'android' ? 'android' : 'chromium' },
+    data: { client, app_version: '2.3.3', os_name: client === 'android' ? 'android' : 'chromium' },
   });
   if (result.status >= 400 || !result.json.installation_id || !result.json.secret) {
     throw new Error(`${client} install failed: ${JSON.stringify(result)}`);

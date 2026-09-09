@@ -17,13 +17,13 @@ function main() {
   assert.doesNotMatch(background, /declarativeNetRequest/);
 
   const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest.json'), 'utf8'));
-  assert.strictEqual(manifest.version, '2.3.2');
+  assert.strictEqual(manifest.version, '2.3.3');
   assert.ok(manifest.host_permissions.includes('https://kurdishsub.bdxhq.com/*'));
   assert.ok(!manifest.permissions.includes('declarativeNetRequest'));
   assert.ok(!JSON.stringify(manifest.host_permissions).includes('127.0.0.1'));
 
   const ff = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'manifest-firefox.json'), 'utf8'));
-  assert.strictEqual(ff.version, '2.3.2');
+  assert.strictEqual(ff.version, '2.3.3');
   assert.strictEqual(ff.manifest_version, 2);
   assert.ok(ff.browser_specific_settings.gecko.id);
 

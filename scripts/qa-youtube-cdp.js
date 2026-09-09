@@ -109,6 +109,7 @@ async function main() {
     const pending = new Map();
     const requestMeta = new Map();
     const network = [];
+    const runtimeErrors = [];
 
     ws.on('message', (raw) => {
       const msg = JSON.parse(String(raw));
@@ -138,6 +139,20 @@ async function main() {
           method: meta.method || 'GET',
           initiatorExt: !!meta.initiatorExt,
         });
+      }
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const text = String(
+          msg.params?.exceptionDetails?.text ||
+            msg.params?.exceptionDetails?.exception?.description ||
+            '',
+        );
+        runtimeErrors.push(text);
+      }
+      if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args || [])
+          .map((a) => a.value || a.description || '')
+          .join(' ');
+        if (text) runtimeErrors.push(String(text));
       }
     });
 
@@ -333,6 +348,94 @@ async function main() {
       })()`);
     }
 
+    async function runtimeProbe() {
+      return swEval(`(async () => {
+        const tabs = await chrome.tabs.query({ url: '*://www.youtube.com/*' });
+        const tab = tabs[0];
+        if (!tab) return { error: 'no youtube tab' };
+        await ensureHostContentScripts(tab.id, tab.url);
+        const [{ result }] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: async () => {
+            const video = document.querySelector('video');
+            const hasIndexer = typeof findSubtitleIndexByTime === 'function';
+            let seek = null;
+            let indexerSelfTest = null;
+            if (hasIndexer) {
+              const local = [
+                { id: 's0', start: 0, end: 1.5, text: 'one' },
+                { id: 's1', start: 1.5, end: 3.0, text: 'two' },
+                { id: 's2', start: 3.0, end: 5.0, text: 'three' },
+              ];
+              indexerSelfTest = {
+                mid: findSubtitleIndexByTime(local, 2.0, 0),
+                back: findSubtitleIndexByTime(local, 0.2, 2),
+                miss: findSubtitleIndexByTime(local, 9, -1),
+              };
+            }
+            const list = typeof subtitles !== 'undefined' && Array.isArray(subtitles) ? subtitles : null;
+            if (hasIndexer && list && list.length && video) {
+              const late = list[Math.min(list.length - 1, 2)] || list[0];
+              video.currentTime = Math.max(0, (late.start || 0) + 0.05);
+              await new Promise((r) => setTimeout(r, 400));
+              const forwardIdx = findSubtitleIndexByTime(list, video.currentTime, 0);
+              video.currentTime = Math.max(0, (list[0].start || 0) + 0.05);
+              await new Promise((r) => setTimeout(r, 400));
+              const backIdx = findSubtitleIndexByTime(list, video.currentTime, forwardIdx);
+              seek = {
+                forwardIdx,
+                backIdx,
+                forwardOk: forwardIdx >= 0,
+                backOk: backIdx >= 0,
+              };
+            }
+            return {
+              hasIndexer,
+              indexerSelfTest,
+              intervalActive: typeof subtitleIntervalId !== 'undefined' && subtitleIntervalId !== null,
+              spaBound: !!globalThis.__kcfsYtSpaBound,
+              overlayCount: document.querySelectorAll('#ckb-subtitle').length,
+              overlayText: ((document.getElementById('ckb-subtitle') || {}).textContent || '').slice(0, 120),
+              looksCkb: /[\\u0600-\\u06FF]/.test(((document.getElementById('ckb-subtitle') || {}).textContent || '')),
+              seek,
+            };
+          },
+        });
+        return result;
+      })()`);
+    }
+
+    async function startMainFlow() {
+      return swEval(`(async () => {
+        const tabs = await chrome.tabs.query({ url: '*://www.youtube.com/*' });
+        const tab = tabs[0];
+        if (!tab) return { error: 'no youtube tab' };
+        const [{ result }] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: async () => {
+            try {
+              if (typeof main === 'function') {
+                await main();
+              } else if (typeof Run === 'function') {
+                await Run();
+              }
+              await new Promise((r) => setTimeout(r, 2500));
+              return {
+                hasIndexer: typeof findSubtitleIndexByTime === 'function',
+                intervalIdType: typeof subtitleIntervalId,
+                intervalActive: typeof subtitleIntervalId !== 'undefined' && subtitleIntervalId !== null,
+                overlayCount: document.querySelectorAll('#ckb-subtitle').length,
+                overlayText: ((document.getElementById('ckb-subtitle') || {}).textContent || '').slice(0, 120),
+              };
+            } catch (e) {
+              return { error: String(e && e.message ? e.message : e) };
+            }
+          },
+        });
+        return result;
+      })()`);
+    }
+
     async function mainProbe(sessionId) {
       const r = await send(
         'Runtime.evaluate',
@@ -411,6 +514,18 @@ async function main() {
       report.pipeline = { error: String(e.message || e) };
     }
 
+    report.mainFlow = await startMainFlow();
+    console.log('mainFlow', report.mainFlow);
+    await sleep(3000);
+    report.runtime = await runtimeProbe();
+    console.log('runtime', report.runtime);
+
+    const errorsBeforeNav = runtimeErrors.slice();
+    report.findSubtitleIndexByTimeErrors = errorsBeforeNav.filter((t) =>
+      /findSubtitleIndexByTime is not defined/i.test(t),
+    ).length;
+    console.log('findSubtitleIndexByTimeErrors', report.findSubtitleIndexByTimeErrors);
+
     // SPA-ish navigation
     await send(
       'Page.navigate',
@@ -427,8 +542,11 @@ async function main() {
     await send('Page.navigate', { url: WITH_CAPTIONS }, sessionId);
     await sleep(10000);
     console.log('ensure3', await ensureScripts());
+    await startMainFlow();
+    await sleep(2500);
     const back = await acquireCaptions();
     const main3 = await mainProbe(sessionId);
+    const runtimeBack = await runtimeProbe();
     report.spa = {
       firstVideoId: main1.videoId,
       secondVideoId: main2.videoId,
@@ -443,10 +561,11 @@ async function main() {
         count: back.count,
         source: back.source,
       },
+      runtimeBack,
     };
     console.log('spa', report.spa);
 
-    if (main1.overlayCount > 1 || main3.overlayCount > 1) {
+    if (main1.overlayCount > 1 || main3.overlayCount > 1 || (runtimeBack?.overlayCount || 0) > 1) {
       throw new Error('Duplicate overlays detected');
     }
     if (!main2.videoId || main2.videoId === main1.videoId) {
@@ -461,8 +580,29 @@ async function main() {
 
     const net = summarizeNetwork();
     report.network = net;
+    report.findSubtitleIndexByTimeErrors = runtimeErrors.filter((t) =>
+      /findSubtitleIndexByTime is not defined/i.test(t),
+    ).length;
     console.log('network', net);
+    console.log('findSubtitleIndexByTimeErrors', report.findSubtitleIndexByTimeErrors);
 
+    if (report.findSubtitleIndexByTimeErrors > 0) {
+      throw new Error('ReferenceError findSubtitleIndexByTime observed');
+    }
+    if (!report.runtime?.hasIndexer) {
+      throw new Error('findSubtitleIndexByTime missing in content-script world');
+    }
+    if (
+      !report.runtime?.indexerSelfTest ||
+      report.runtime.indexerSelfTest.mid !== 1 ||
+      report.runtime.indexerSelfTest.back !== 0 ||
+      report.runtime.indexerSelfTest.miss !== -1
+    ) {
+      throw new Error('findSubtitleIndexByTime self-test failed in content-script world');
+    }
+    if (report.runtime?.seek && report.runtime.seek.forwardOk !== true) {
+      throw new Error('Seek forward index selection failed');
+    }
     if (net.extensionPlayer400 > 0) {
       throw new Error('Extension initiated youtubei/v1/player returned 400');
     }
