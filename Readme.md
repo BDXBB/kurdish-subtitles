@@ -126,6 +126,26 @@ If you have any suggestion that would make this better please fork the repo and 
 
 ---
 
+## Development & QA 🛠️
+
+```bash
+npm install          # installs the QA harness dependency (ws)
+npm test             # unit + static release-contract tests (no browser needed)
+npm run build        # builds release/chrome, release/edge, release/firefox
+npm run package      # builds the .zip bundles + SHA256SUMS.txt
+npm run qa:youtube   # end-to-end gate: loads release/chrome in a real Chrome via CDP
+```
+
+`npm run qa:youtube` launches a throwaway Chrome profile, loads the built extension over the DevTools
+Protocol, and asserts the whole YouTube flow: caption acquisition, Kurdish translation, cue-timing
+preservation, SPA navigation, overlay uniqueness, and that no `tlang=ckb` or `youtubei/v1/player`
+400/429 regressions are emitted. It prints `QA_PASSED` and exits `0` on success.
+
+Override the fixture videos with `YT_WITH_CAPTIONS` / `YT_NO_CAPTIONS`, the browser with
+`CHROME_PATH`, and the debugging port with `CDP_PORT`.
+
+---
+
 ## Contact 📧
  [![Telegram: SILVER](https://img.shields.io/badge/Telegram%20-blue.svg?logo=telegram)](https://t.me/BDXBB)
 

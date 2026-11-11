@@ -10,3 +10,9 @@ release/
 .env
 .env.*
 *.log
+
+# Legacy packaged artifact (canonical builds live in release/packages/)
+/kurdish-translator-extension.zip
+
+# Raw local screen captures (README only uses Preview/image1..3.png)
+Preview/Screenshot*
