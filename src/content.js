@@ -1357,6 +1357,7 @@ async function showSubtitle(text) {
     if (subtitleBox.parentElement !== container) container.appendChild(subtitleBox);
     applyTextDirection(subtitleBox);
     subtitleBox.innerText = text;
+    subtitleBox.style.display = text ? 'block' : 'none';
   }
 
 }
@@ -1448,6 +1449,7 @@ function StopACleanup() {
     subtitleIntervalId = null;
   }
   clearTranslationState();
+  linkedInCue = ''; // the line on screen has to be translated again
   statusMessageShown = false;
   subtitles = null;
   subtitlesAreTranslated = false;
@@ -2970,6 +2972,36 @@ function readLinkedInTextTrack(video) {
   return cues.length ? cues : undefined;
 }
 
+// The signed-in player draws captions itself: there is no caption URL and no
+// video text track, so each line is translated as it appears on screen.
+let linkedInCue = '';
+
+async function syncLinkedInLiveCaption() {
+  const video = document.querySelector('video');
+  const display = video?.closest('.video-js')?.querySelector('.vjs-text-track-display');
+  if (!display || video.dataset.captionsUrl || video.textTracks.length) return;
+  if (!settings.translationEnabled) {
+    linkedInCue = '';
+    display.style.opacity = '';
+    return;
+  }
+
+  const lines = Array.from(display.querySelectorAll('.vjs-text-track-cue'), (cue) => cue.textContent);
+  const text = normalizeSubtitleText(lines.join(' '));
+  if (text === linkedInCue) return;
+  linkedInCue = text;
+  if (!text) {
+    showSubtitle('');
+    return;
+  }
+
+  const translated = getCachedTranslation(text) || await enqueueTranslation(text);
+  if (text !== linkedInCue) return;
+  // The original line stays visible if it could not be translated.
+  display.style.opacity = translated ? '0' : '';
+  showSubtitle(translated || '');
+}
+
 // Returns undefined while the lesson player or its captions are not there yet.
 async function fetchLinkedInSubtitles() {
   const video = document.querySelector('video[data-captions-url]') || document.querySelector('video');
@@ -3351,6 +3383,9 @@ async function main() {
     if (!settings.translationEnabled) return;
 
     const hostname = window.location.hostname;
+    // LinkedIn may have no caption file to load. Remember the video anyway, or
+    // every page change would call main() again and wipe the translated line.
+    if (hostname.includes('linkedin.com')) lastVideoSrc = getCurrentVideoSrc();
     const requestedYouTubeVideoId = hostname.includes('youtube.com') ? getYouTubeVideoId() : null;
     const fetched = await fetchSubtitlesForHost(hostname);
     if (requestId !== subtitleFetchRequestId) return;
@@ -6598,6 +6633,7 @@ function handleLocationChange() {
 // Thank You Stackoverflow https://stackoverflow.com/questions/56889759/how-javascript-engine-detects-dom-changes
 const observer = new MutationObserver((doc) => {
   refreshAiAvailability();
+  if (window.location.hostname.includes('linkedin.com')) syncLinkedInLiveCaption();
   if (handleLocationChange()) {
     return;
   } else if (window.location.hostname.includes('udemy.com')) {

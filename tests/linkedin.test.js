@@ -75,6 +75,51 @@ const tests = {
     assert.deepEqual(calls.saved, []);
   },
 
+  async 'the signed-in player caption on screen is translated as it appears'() {
+    let cues = ['Remote  tools\nhelp'];
+    const shown = [];
+    const display = { style: {}, querySelectorAll: () => cues.map((text) => ({ textContent: text })) };
+    const video = { dataset: {}, textTracks: [], closest: () => ({ querySelector: () => display }) };
+    const context = load(section(content, 'function buildLinkedInCacheId', 'async function fetchSubtitlesForHost'), {
+      document: { querySelector: () => video },
+      settings: { translationEnabled: true },
+      normalizeSubtitleText: (text) => text.replace(/\s+/g, ' ').trim(),
+      getCachedTranslation: () => null,
+      enqueueTranslation: async (text) => `ckb:${text}`,
+      showSubtitle: (text) => shown.push(text),
+    });
+    await context.syncLinkedInLiveCaption();
+    await context.syncLinkedInLiveCaption();
+    assert.deepEqual(shown, ['ckb:Remote tools help']);
+    assert.equal(display.style.opacity, '0');
+    cues = [];
+    await context.syncLinkedInLiveCaption();
+    assert.equal(shown.at(-1), '');
+    context.settings.translationEnabled = false;
+    await context.syncLinkedInLiveCaption();
+    assert.equal(display.style.opacity, '');
+  },
+
+  async 'a player without a caption file is not reloaded on every page change'() {
+    const context = load(section(content, 'async function main()', 'const AI_MODEL_AUTO'), {
+      mainInFlight: false,
+      mainQueued: false,
+      subtitleFetchRequestId: 0,
+      lastVideoSrc: 'blob:lesson',
+      settings: { translationEnabled: true },
+      window: { location: { hostname: 'www.linkedin.com' } },
+      // StopACleanup forgets the video, which made the observer call main() again.
+      StopACleanup: () => { context.lastVideoSrc = null; },
+      getCurrentVideoSrc: () => 'blob:lesson',
+      fetchSubtitlesForHost: async () => undefined,
+      console,
+    });
+    const running = context.main();
+    assert.equal(context.lastVideoSrc, 'blob:lesson');
+    await running;
+    assert.equal(context.lastVideoSrc, 'blob:lesson');
+  },
+
   'a VTT file with Windows line endings is split into cues'() {
     const context = load(section(content, 'function PsTTV', 'async function translateAndShow'), { console });
     const cues = context.PsTTV('WEBVTT\r\n\r\n1\r\n00:00:00.002 --> 00:00:03.004\r\nFirst\r\n\r\n2\r\n00:00:03.004 --> 00:00:07.006\r\nSecond\r\n');
