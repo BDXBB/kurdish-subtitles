@@ -18,6 +18,7 @@ function ensureDefaults() {
     AI_ENABLED: false,
     SERVER_TRANSLATE_ENABLED: true,
     CLIENT_FALLBACK_ENABLED: true,
+    SHARE_CLIENT_TRANSLATIONS: true,
   };
   return new Promise((resolve) => {
     chrome.storage.local.get(Object.keys(defaults), (current) => {
@@ -81,6 +82,13 @@ chrome.runtime.onInstalled.addListener((details) => {
   }
 });
 
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !changes.privacyConsent) return;
+  showConsentBadge();
+  bootstrapPlatform();
+});
+showConsentBadge().catch(() => {});
+
 chrome.runtime.onStartup?.addListener(() => {
   migrateStorageSchema()
     .then(() => bootstrapPlatform())
@@ -104,11 +112,12 @@ const YOUTUBE_MAIN_SCRIPTS = ['src/caption/yt_timedtext.js'];
 
 function isSupportedHostUrl(url) {
   try {
-    const host = new URL(url).hostname;
+    const { hostname: host, pathname } = new URL(url);
     return (
       host.includes('youtube.com') ||
       host.includes('frontendmasters.com') ||
-      host.includes('udemy.com')
+      host.includes('udemy.com') ||
+      (host === 'www.linkedin.com' && pathname.startsWith('/learning'))
     );
   } catch {
     return false;
@@ -158,7 +167,20 @@ if (chrome.tabs?.onUpdated) {
   });
 }
 
+function hasPrivacyConsent() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(['privacyConsent'], (result) => resolve(!!result?.privacyConsent));
+  });
+}
+
+// A "!" on the toolbar icon tells the user the popup is waiting for their consent.
+async function showConsentBadge() {
+  const action = chrome.action || chrome.browserAction;
+  action?.setBadgeText({ text: (await hasPrivacyConsent()) ? '' : '!' });
+}
+
 async function bootstrapPlatform() {
+  if (!(await hasPrivacyConsent())) return;
   try {
     await KurdishPlatform.ensureInstallation();
     await KurdishPlatform.apiRequestWithRetry('POST', '/api/v1/installations/authenticate');
@@ -249,7 +271,17 @@ function isAiFetchAllowed(endpoint) {
   if (allow.some((prefix) => origin === prefix || String(endpoint).startsWith(prefix + '/'))) {
     return true;
   }
-  return false;
+  // The user's own OpenAI-compatible provider, read from storage so a request
+  // cannot name an arbitrary destination.
+  return new Promise((resolve) => {
+    chrome.storage.local.get(['AI_BASE_URL'], (result) => {
+      try {
+        resolve(new URL(result?.AI_BASE_URL).origin === origin);
+      } catch (error) {
+        resolve(false);
+      }
+    });
+  });
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -258,8 +290,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
+  const refused = { success: false, error: 'Accept the privacy policy first', error_code: 'consent_required' };
+
   if (message.type === 'AI_FETCH') {
-    handleAiFetch(message.payload, sender).then(sendResponse).catch((error) => {
+    hasPrivacyConsent().then((ok) => (ok ? handleAiFetch(message.payload, sender) : refused)).then(sendResponse).catch((error) => {
       sendResponse({ success: false, error: error.message || 'AI request failed' });
     });
     return true;
@@ -299,7 +333,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  handler(message, sender).then((result) => {
+  // The status request only reads local storage; everything else reaches the server.
+  const allowed = message.type === 'API_PLATFORM_STATUS' ? Promise.resolve(true) : hasPrivacyConsent();
+  allowed.then((ok) => (ok ? handler(message, sender) : refused)).then((result) => {
     sendResponse(stripSecrets(result, sender));
   }).catch((error) => {
     sendResponse({ success: false, error: error.message || 'Request failed' });
@@ -383,6 +419,10 @@ async function handleCaptionsGet(message) {
 }
 
 async function handleCaptionsUploadTranslation(message) {
+  const prefs = await KurdishPlatform.storageGet(['SHARE_CLIENT_TRANSLATIONS']);
+  if (prefs.SHARE_CLIENT_TRANSLATIONS === false) {
+    return { success: false, error_code: 'sharing_disabled' };
+  }
   const body = {
     source: message.source,
     source_id: message.sourceId,
@@ -715,7 +755,7 @@ async function persistRecoveryCode(code) {
 
 async function handleAiFetch(payload) {
   const { endpoint, options } = payload || {};
-  if (!isAiFetchAllowed(endpoint)) {
+  if (!(await isAiFetchAllowed(endpoint))) {
     return { success: false, error: 'Endpoint not allowed' };
   }
   const fetchOptions = {

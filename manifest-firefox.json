@@ -27,6 +27,7 @@
     "https://*.udemy.com/*",
     "https://udemy.com/*",
     "https://www.udemy.com/*",
+    "https://www.linkedin.com/learning/*",
     "https://translate.googleapis.com/*",
     "https://translation.googleapis.com/*",
     "https://g4f.dev/*",
@@ -59,7 +60,8 @@
         "https://frontendmasters.com/*",
         "https://*.udemy.com/*",
         "https://udemy.com/*",
-        "https://www.udemy.com/*"
+        "https://www.udemy.com/*",
+        "https://www.linkedin.com/learning/*"
       ],
       "js": [
         "src/platform/caption-flow.js",

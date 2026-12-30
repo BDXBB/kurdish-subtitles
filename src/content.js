@@ -77,6 +77,7 @@ const aiState = {
   imageModelsByProvider: {},
   lastVideoUrl: '',
   isLoadingTranscript: false,
+  generation: 0,
   lastAction: null,
   requestId: 0,
   noTranscriptNotice: false
@@ -542,7 +543,7 @@ async function applyLaravelCaptionsIfAvailable(source, sourceId, cacheId) {
     source,
     sourceId,
     'en',
-    wantTranslate ? targetLang : undefined,
+    wantTranslate && prefs.SERVER_TRANSLATE_ENABLED !== false ? targetLang : undefined,
   );
   if (!response) return null;
 
@@ -620,11 +621,13 @@ async function ensureServerOrFallbackTranslation(source, sourceId, sourceSegment
       const translated = [];
       for (const seg of normalized) {
         const text = await translateText(seg.text, targetLang, 'en');
+        // Never cache or share the source text as if it were a translation.
+        if (!text) throw new Error('translation_failed');
         translated.push({
           id: seg.id,
           start: seg.start,
           end: seg.end,
-          text: text || seg.text,
+          text,
         });
       }
       subtitlesAreTranslated = true;
@@ -686,7 +689,6 @@ async function proxyFetch(endpoint, options = {}) {
           return;
         }
         if (!response.success) {
-          console.error('[Content] Background error:', response.error);
           reject(new Error(response.error || 'Proxy fetch failed'));
           return;
         }
@@ -696,6 +698,7 @@ async function proxyFetch(endpoint, options = {}) {
           ok: response.ok !== undefined ? response.ok : (response.status >= 200 && response.status < 300),
           status: response.status,
           statusText: response.statusText,
+          headers: new Headers(response.headers || {}),
           text: () => Promise.resolve(response.text),
           json: () => {
             try {
@@ -1322,6 +1325,38 @@ async function showSubtitle(text) {
 
     applyTextDirection(subtitleBox);
     subtitleBox.innerText = text;
+  } else if (hostname.includes('linkedin.com')) {
+    const video = document.querySelector('video');
+    // The video-js wrapper is what goes fullscreen, so the box has to live inside it.
+    const container = video?.closest('.video-js') || video?.parentElement;
+    if (!container) return;
+    if (window.getComputedStyle(container).position === 'static') {
+      container.style.position = 'relative';
+    }
+    if (!subtitleBox) {
+      subtitleBox = document.createElement('div');
+      subtitleBox.id = 'ckb-subtitle';
+      Object.assign(subtitleBox.style, {
+        position: 'absolute',
+        bottom: '12%',
+        left: '50%',
+        transform: 'translateX(-50%)',
+        width: 'max-content',
+        maxWidth: '90%',
+        padding: '8px 16px',
+        borderRadius: '6px',
+        background: 'rgba(0,0,0,0.75)',
+        color: '#ffffff',
+        fontSize,
+        textAlign: 'center',
+        pointerEvents: 'none',
+        unicodeBidi: 'embed',
+        zIndex: '9999'
+      });
+    }
+    if (subtitleBox.parentElement !== container) container.appendChild(subtitleBox);
+    applyTextDirection(subtitleBox);
+    subtitleBox.innerText = text;
   }
 
 }
@@ -1330,12 +1365,14 @@ async function showSubtitle(text) {
 
 async function GetpsVTT(url) {
   const res = await fetch(url);
+  if (!res.ok) throw new Error(`Caption download failed: ${res.status}`);
   const text = await res.text();
   return PsTTV(text);
 }
 
 function PsTTV(vtt) {
   const blocks = vtt
+    .replace(/\r\n?/g, '\n')      // Windows line endings would hide the blank lines
     .replace(/^WEBVTT\s*/i, '')   // Remove WEBVTT
     .trim()
     .split(/\n{2,}/);             // Divide texts with two or more line breaks
@@ -2868,8 +2905,9 @@ async function startTranslation(subtitles) {
 
 
 function Run() {
-  chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue', 'PAG_API_KEY', 'FONT_SIZE'], (result) => {
-    settings.translationEnabled = result?.translationEnabled !== false;
+  chrome.storage.local.get(['translationEnabled', 'Tolanguagevalue', 'PAG_API_KEY', 'FONT_SIZE', 'privacyConsent'], (result) => {
+    // Nothing is translated or sent until the privacy policy is accepted in the popup.
+    settings.translationEnabled = !!result?.privacyConsent && result.translationEnabled !== false;
     settings.Tolanguagevalue = result?.Tolanguagevalue || 'ckb';
     settings.PAG_API_KEY = result?.PAG_API_KEY || null;
     settings.FONT_SIZE = normalizeFontSize(result?.FONT_SIZE);
@@ -2890,8 +2928,80 @@ function Run() {
     main();
   });
 }
+// Consent given while this page is already open.
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !changes.privacyConsent?.newValue) return;
+  // Run() already set the page up; only turn translation on and load captions.
+  chrome.storage.local.get(['translationEnabled'], (result) => {
+    settings.translationEnabled = result?.translationEnabled !== false;
+    reloadSubtitles();
+  });
+});
 /// Call & Show ///
 
+
+// LinkedIn Learning courses are paid content, so their captions are never sent
+// to the Kurdish Subtitles server: they are translated and cached locally only.
+function buildLinkedInCacheId(assetUrn) {
+  return assetUrn ? `linkedin:${assetUrn}` : '';
+}
+
+function isLinkedInCaptionsUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname === 'www.linkedin.com';
+  } catch {
+    return false;
+  }
+}
+
+// Fallback for players that expose a text track instead of a caption URL.
+function readLinkedInTextTrack(video) {
+  const tracks = Array.from(video.textTracks || [])
+    .filter((track) => track.kind === 'captions' || track.kind === 'subtitles');
+  const track = tracks.find((item) => String(item.language).startsWith('en')) || tracks[0];
+  if (!track) return undefined;
+  if (track.mode === 'disabled') track.mode = 'hidden'; // cues load only when enabled
+  const cues = Array.from(track.cues || []).map((cue) => ({
+    start: cue.startTime,
+    end: cue.endTime,
+    text: cue.text.replace(/\s+/g, ' ').trim()
+  }));
+  return cues.length ? cues : undefined;
+}
+
+// Returns undefined while the lesson player or its captions are not there yet.
+async function fetchLinkedInSubtitles() {
+  const video = document.querySelector('video[data-captions-url]') || document.querySelector('video');
+  if (!video) return undefined;
+
+  const captionsUrl = video.dataset.captionsUrl;
+  if (!captionsUrl || !isLinkedInCaptionsUrl(captionsUrl)) {
+    const cues = readLinkedInTextTrack(video);
+    if (cues) subtitlesAreTranslated = false;
+    return cues;
+  }
+
+  // The id comes from the same element as the captions, so lessons cannot mix.
+  const cacheId = buildLinkedInCacheId(video.dataset.digitalmediaAssetUrn);
+  if (cacheId) {
+    await ensurePersistentTranslationCache(cacheId);
+    const cached = await getSubtitleCache(cacheId, settings.Tolanguagevalue);
+    if (cached && Array.isArray(cached.subtitles) && cached.subtitles.length > 0) {
+      subtitlesAreTranslated = !!cached.isTranslated;
+      setSubtitleStatusReason(null);
+      return cached.subtitles;
+    }
+  }
+
+  const subs = await GetpsVTT(captionsUrl);
+  subtitlesAreTranslated = false;
+  if (subs.length > 0) {
+    setSubtitleStatusReason(null);
+    if (cacheId) queueSubtitleCacheSave(cacheId, settings.Tolanguagevalue, subs, false);
+  }
+  return subs;
+}
 
 async function fetchSubtitlesForHost(hostname) {
   let fetched = null;
@@ -3206,6 +3316,8 @@ async function fetchSubtitlesForHost(hostname) {
       console.error("Error ", e);
     }
 
+  } else if (hostname.includes('linkedin.com')) {
+    return fetchLinkedInSubtitles();
   }
 
   return fetched;
@@ -3213,8 +3325,9 @@ async function fetchSubtitlesForHost(hostname) {
 
 async function loadSubtitlesOnly() {
   const hostname = window.location.hostname;
+  const requestId = subtitleFetchRequestId;
   const fetched = await fetchSubtitlesForHost(hostname);
-  if (fetched === undefined) return null;
+  if (fetched === undefined || requestId !== subtitleFetchRequestId) return null;
 
   if (fetched && fetched.length > 0) {
     setSubtitleStatusReason(null);
@@ -3257,7 +3370,7 @@ async function main() {
       // // console.log(subtitles)
     } else {
       const hasVideo = !!document.querySelector("video");
-      if (hasVideo || hostname.includes('frontendmasters.com') || hostname.includes('youtube.com') || hostname.includes('udemy.com')) {
+      if (hasVideo || hostname.includes('frontendmasters.com') || hostname.includes('youtube.com') || hostname.includes('udemy.com') || hostname.includes('linkedin.com')) {
         console.warn("subtitles does't exist");
         showNoSubtitlesMessage();
       }
@@ -3278,14 +3391,12 @@ const AI_MODEL_AUTO = 'auto';
 const AI_PROVIDER_AUTO = 'auto';
 const AI_IMAGE_PROVIDER_AUTO = 'auto';
 const AI_IMAGE_MODEL_AUTO = 'auto';
-const AI_NO_TRANSCRIPT_TEXT = 'لا يدعم هذا فيديو';
 const AI_SUPPORTED_HOSTS = ['youtube.com', 'frontendmasters.com', 'udemy.com'];
 
 const AI_PROVIDERS = [
   { id: 'auto', label: 'Auto (Fallback)', endpoint: '', defaultModel: 'gpt-4o-mini', requiresKey: false },
   { id: 'pollinations', label: 'Pollinations (free)', endpoint: 'https://text.pollinations.ai/openai', defaultModel: 'openai', requiresKey: false, modelsEndpoint: 'https://text.pollinations.ai/models' },
-  { id: 'g4f', label: 'G4F.space (free)', endpoint: 'https://g4f.space/api/auto/chat/completions', defaultModel: 'auto', requiresKey: false, modelsEndpoint: 'https://g4f.space/api/auto/models' },
-  { id: 'g4f-dev', label: 'G4F.dev (free)', endpoint: 'https://g4f.dev/ai/', defaultModel: 'auto', requiresKey: false, modelsEndpoint: 'https://g4f.dev/api/models' },
+  { id: 'g4f', label: 'G4F', endpoint: 'https://g4f.space/v1/chat/completions', modelsEndpoint: 'https://g4f.space/v1/models', defaultModel: 'auto', requiresKey: false },
   { id: 'openai', label: 'OpenAI', endpoint: 'https://api.openai.com/v1/chat/completions', defaultModel: 'gpt-4o-mini', requiresKey: true, modelsEndpoint: 'https://api.openai.com/v1/models' },
   { id: 'custom', label: 'Custom (OpenAI-compatible)', endpoint: '', defaultModel: 'gpt-4o-mini', requiresKey: false }
 ];
@@ -3307,6 +3418,15 @@ const DEFAULT_IMAGE_MODEL = {
 const AI_UI_LANG = {
   ckb: {
     name: 'کوردی (سۆرانی)',
+    g4fCredits: 'باڵانسی G4F بەس نییە. کلیلی G4F یان دابینکەرێکی تر بەکاربهێنە.',
+    retryAfter: 'دوای {n} چرکە دووبارە هەوڵ بدەوە.',
+    aiUnavailable: 'خزمەتگوزاریی زیرەکیی دەستکرد ئێستا بەردەست نییە.',
+    prompts: ["پوختەی ڤیدیۆکە", "خاڵە سەرەکییەکان", "ئەنجامەکە چییە؟"],
+    you: 'تۆ',
+    retry: 'دووبارە هەوڵ بدەوە',
+    send: 'ناردن',
+    actions: 'کردارەکان',
+    copyFailed: 'کۆپی نەکرا',
     aiAssistant: 'AI',
     askAboutVideo: 'پرسیار لەسەر ڤیدیۆکە بکە',
     settings: 'ڕێکخستنەکان',
@@ -3328,11 +3448,16 @@ const AI_UI_LANG = {
     generateImage: 'دروستکردنی وێنە',
     generateImageDesc: 'لە پرۆمپتەوە وێنەیەک دروستبکە',
     analyzeImage: 'شیکاری وێنە',
-    analyzeImageDesc: ' ',
+    analyzeImageDesc: 'پرسیار لەسەر وێنەیەکی هەڵبژێردراو بکە',
     reloadTranscript: 'ڕیلۆدکردنی ڕستە',
     showOnVideo: 'پیشاندان لەسەر ڤیدیۆ',
     clearChat: 'سڕینەوەی گفتوگۆ',
-    noTranscript: 'ڕستە بەردەست نییە',
+    noTranscript: 'کابشنی ڤیدیۆ بونی نییە',
+    loadingCaptions: 'کابشنەکان بار دەکرێن…',
+    captionsLoaded: 'کابشنەکان بار کران',
+    captionLoadFailed: 'کابشنەکان بار نەکران.',
+    playForCaption: 'بۆ بینینی کابشنی ئێستا، ڤیدیۆکە لێ بدە.',
+    sendingCaptionParts: 'بەشەکانی کابشن کە دەنێردرێن',
     loading: 'بارکردن...',
     loaded: 'بارکرا',
     refreshModels: 'نوێکردنەوەی مۆدێلەکان',
@@ -3356,6 +3481,15 @@ const AI_UI_LANG = {
   },
   ar: {
     name: 'العربية',
+    g4fCredits: 'رصيد G4F غير كافٍ. تحقّق من مفتاح G4F والرصيد أو اختر مزوّداً آخر.',
+    retryAfter: 'حاول مجدداً بعد {n} ثانية.',
+    aiUnavailable: 'خدمة الذكاء الاصطناعي غير متاحة حالياً.',
+    prompts: ["لخّص الفيديو", "أهم النقاط", "ما هي الخلاصة؟"],
+    you: 'أنت',
+    retry: 'إعادة المحاولة',
+    send: 'إرسال',
+    actions: 'خيارات',
+    copyFailed: 'تعذّر النسخ',
     aiAssistant: 'AI',
     askAboutVideo: 'اسأل عن الفيديو...',
     settings: 'الإعدادات',
@@ -3381,7 +3515,12 @@ const AI_UI_LANG = {
     reloadTranscript: 'إعادة تحميل النص',
     showOnVideo: 'عرض على الفيديو',
     clearChat: 'مسح المحادثة',
-    noTranscript: 'النص غير متوفر',
+    noTranscript: 'كابنشن غير متوفر',
+    loadingCaptions: 'جارٍ تحميل الكابشن…',
+    captionsLoaded: 'تم تحميل الكابشن',
+    captionLoadFailed: 'تعذّر تحميل الكابشن.',
+    playForCaption: 'شغّل الفيديو لعرض الكابشن الحالي.',
+    sendingCaptionParts: 'أجزاء الكابشن الجاري إرسالها',
     loading: 'جاري التحميل...',
     loaded: 'تم التحميل',
     refreshModels: 'تحديث النماذج',
@@ -3394,12 +3533,26 @@ const AI_UI_LANG = {
     wordsFailed: 'فشل جمع الكلمات',
     useAutoModel: 'هل تريد استخدام Auto؟',
     useAuto: 'استخدام Auto',
+    copy: 'نسخ',
+    copied: 'تم النسخ!',
+    openai: 'OpenAI',
+    pollinations: 'Pollinations (مجاني)',
+    custom: 'مزوّد مخصص',
     availableModels: 'النماذج المتاحة',
     serviceWarning: 'قد تكون الخدمة بطيئة أو لا تعمل أحياناً. إذا واجهت مشكلة، جرب تغيير المزود.',
     openVideo: 'فتح الفيديو'
   },
   en: {
     name: 'English',
+    g4fCredits: 'Insufficient G4F credits. Check your G4F key and balance or choose another provider.',
+    retryAfter: 'Try again in {n} seconds.',
+    aiUnavailable: 'AI service is currently unavailable.',
+    prompts: ["Summarize video", "Key points", "What’s the takeaway?"],
+    you: 'You',
+    retry: 'Try again',
+    send: 'Send',
+    actions: 'Actions',
+    copyFailed: 'Copy failed',
     aiAssistant: 'AI',
     askAboutVideo: 'Ask about the video...',
     settings: 'Settings',
@@ -3425,7 +3578,12 @@ const AI_UI_LANG = {
     reloadTranscript: 'Reload Transcript',
     showOnVideo: 'Show on Video',
     clearChat: 'Clear Chat',
-    noTranscript: 'No transcript available',
+    noTranscript: 'Video captions are unavailable',
+    loadingCaptions: 'Loading captions…',
+    captionsLoaded: 'Captions loaded',
+    captionLoadFailed: 'Could not load captions.',
+    playForCaption: 'Play the video to see the current caption.',
+    sendingCaptionParts: 'Caption parts being sent',
     loading: 'Loading...',
     loaded: 'Loaded',
     refreshModels: 'Refresh Models',
@@ -3438,6 +3596,11 @@ const AI_UI_LANG = {
     wordsFailed: 'Words failed',
     useAutoModel: 'Do you want to use Auto?',
     useAuto: 'Use Auto',
+    copy: 'Copy',
+    copied: 'Copied!',
+    openai: 'OpenAI',
+    pollinations: 'Pollinations (free)',
+    custom: 'Custom provider',
     availableModels: 'Available Models',
     serviceWarning: 'Services may be slow or unavailable at times. If you encounter issues, try changing the provider.',
     openVideo: 'Open video'
@@ -3469,7 +3632,11 @@ const AI_LANGUAGE_LABELS = {
 function parseMarkdown(text) {
   if (!text) return '';
 
-  return text
+  // The output goes to innerHTML, so escape everything the model sent first.
+  const escapes = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+  return String(text)
+    .replace(/[&<>"']/g, (char) => escapes[char])
     // Code blocks
     .replace(/```(\w+)?\n([\s\S]*?)```/g, '<pre><code>$2</code></pre>')
     .replace(/`([^`]+)`/g, '<code>$1</code>')
@@ -3480,7 +3647,9 @@ function parseMarkdown(text) {
     .replace(/\*([^*]+)\*/g, '<em>$1</em>')
     .replace(/_([^_]+)_/g, '<em>$1</em>')
     // Links
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
+    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, url) => (
+      /^https?:\/\//i.test(url) ? `<a href="${url}" target="_blank" rel="noopener">${label}</a>` : label
+    ))
     // Headers
     .replace(/^### (.*$)/gim, '<h3>$1</h3>')
     .replace(/^## (.*$)/gim, '<h2>$1</h2>')
@@ -3495,12 +3664,7 @@ function parseMarkdown(text) {
 
 // Get UI language - defaults to Kurdish (ckb)
 function getAiUiLang() {
-  const lang = normalizeLang(settings.Tolanguagevalue);
-  if (AI_UI_LANG[lang]) return AI_UI_LANG[lang];
-  // Fallback logic
-  if (lang === 'ar') return AI_UI_LANG.ar;
-  if (lang === 'en') return AI_UI_LANG.en;
-  return AI_UI_LANG.ckb; // Default to Kurdish
+  return AI_UI_LANG[settings.uiLanguage] || AI_UI_LANG.ckb;
 }
 
 function isSupportedHost() {
@@ -3511,10 +3675,12 @@ function isSupportedHost() {
 function loadAiSettings() {
   return new Promise((resolve) => {
     chrome.storage.local.get([
+      'MNLANGUAGE',
       'AI_ENABLED',
       'AI_PROVIDER',
       'AI_MODEL',
       'AI_API_KEY',
+      'AI_G4F_KEY',
       'AI_BASE_URL',
       'AI_IMAGE_PROVIDER',
       'AI_IMAGE_MODEL',
@@ -3522,11 +3688,14 @@ function loadAiSettings() {
       'AI_OUTPUT_LANGUAGE',
       'AI_CONTEXT_MODE'
     ], (result) => {
+      settings.uiLanguage = result?.MNLANGUAGE || 'ckb';
+      const savedProvider = getProviderById(result?.AI_PROVIDER === 'g4f-dev' ? 'g4f' : result?.AI_PROVIDER);
       resolve({
-        enabled: result?.AI_ENABLED !== false,
-        provider: result?.AI_PROVIDER || AI_PROVIDER_AUTO,
-        model: result?.AI_MODEL || AI_MODEL_AUTO,
+        enabled: result?.AI_ENABLED === true,
+        provider: savedProvider?.id || AI_PROVIDER_AUTO,
+        model: savedProvider && result.AI_MODEL ? result.AI_MODEL : AI_MODEL_AUTO,
         apiKey: result?.AI_API_KEY || '',
+        g4fKey: result?.AI_G4F_KEY || '',
         baseUrl: result?.AI_BASE_URL || '',
         imageProvider: result?.AI_IMAGE_PROVIDER || AI_IMAGE_PROVIDER_AUTO,
         imageModel: result?.AI_IMAGE_MODEL || AI_IMAGE_MODEL_AUTO,
@@ -3544,6 +3713,7 @@ function saveAiSettings(settingsToSave) {
     AI_PROVIDER: settingsToSave.provider,
     AI_MODEL: settingsToSave.model,
     AI_API_KEY: settingsToSave.apiKey,
+    AI_G4F_KEY: settingsToSave.g4fKey,
     AI_BASE_URL: settingsToSave.baseUrl,
     AI_IMAGE_PROVIDER: settingsToSave.imageProvider,
     AI_IMAGE_MODEL: settingsToSave.imageModel,
@@ -3555,6 +3725,12 @@ function saveAiSettings(settingsToSave) {
 
 function getProviderById(providerId) {
   return AI_PROVIDERS.find((provider) => provider.id === providerId);
+}
+
+function providerToken(providerId, prefs) {
+  if (providerId === 'g4f') return prefs.g4fKey;
+  if (providerId === 'openai' || providerId === 'custom') return prefs.apiKey;
+  return '';
 }
 
 function resolveProviderEndpoint(providerId, settingsToUse) {
@@ -3625,24 +3801,21 @@ function ensureAiUi() {
     <div class="ks-ai-panel" id="ks-ai-panel" aria-hidden="true">
       <div class="ks-ai-header">
         <div class="ks-ai-header-left">
-          <span class="ks-ai-title">🤖 ${t.aiAssistant}</span>
+          <span class="ks-ai-title">${t.aiAssistant}</span>
           <div class="ks-ai-model-selector">
             <select id="ks-ai-model" aria-label="${t.model}"></select>
-            <button class="ks-ai-refresh-mini" id="ks-ai-refresh-models" type="button" title="${t.refreshModels}">🔄</button>
+            <button class="ks-ai-refresh-mini" id="ks-ai-refresh-models" type="button" title="${t.refreshModels}">↻</button>
           </div>
         </div>
         <div class="ks-ai-header-actions">
-          <span class="ks-ai-provider-badge" id="ks-ai-provider-badge">${t.auto}</span>
-          <button class="ks-ai-icon" id="ks-ai-settings-toggle" type="button" title="${t.settings}">⚙️</button>
+          <span class="ks-ai-provider-badge" id="ks-ai-provider-badge">${getProviderById(AI_PROVIDER_AUTO).label}</span>
+          <button class="ks-ai-icon" id="ks-ai-settings-toggle" type="button" title="${t.settings}">⚙</button>
           <button class="ks-ai-close" id="ks-ai-close" aria-label="${t.close}" type="button">✕</button>
         </div>
       </div>
       
-      <div class="ks-ai-warning" id="ks-ai-warning">
-        ⚠️ ${t.serviceWarning || 'هەندێک جار خزمەتگوزارییەکان خاون یان کارناکەن. ئەگەر کێشەیەک ڕویدا، Provider بگۆڕە'}
-      </div>
-
       <div class="ks-ai-settings" id="ks-ai-settings" hidden>
+        <div class="ks-ai-warning">${t.serviceWarning}</div>
         <div class="ks-ai-settings-section">
           <div class="ks-ai-settings-title">🎯 ${t.provider}</div>
           <div class="ks-ai-settings-grid">
@@ -3650,12 +3823,9 @@ function ensureAiUi() {
               <span>${t.provider}</span>
               <select id="ks-ai-provider"></select>
             </label>
-            <label class="ks-ai-field ks-ai-field-model">
-              <span>${t.model}</span>
-              <div class="ks-ai-model-select-wrap">
-                <select id="ks-ai-model"></select>
-                <button class="ks-ai-refresh-btn" id="ks-ai-refresh-models" type="button" title="${t.refreshModels}">🔄</button>
-              </div>
+            <label class="ks-ai-field" id="ks-ai-g4f-field">
+              <span>G4F · ${t.apiKey}</span>
+              <input id="ks-ai-g4f-key" type="password" autocomplete="off">
             </label>
           </div>
         </div>
@@ -3720,12 +3890,11 @@ function ensureAiUi() {
           <img id="ks-ai-video-thumb" alt="">
         </div>
         <div class="ks-ai-video-meta">
-          <div class="ks-ai-video-title" id="ks-ai-video-title"></div>
-          <div class="ks-ai-video-links">
-            <a class="ks-ai-video-link" id="ks-ai-video-link" target="_blank" rel="noreferrer">🔗 ${t.openVideo || 'Open video'}</a>
-          </div>
-          <div class="ks-ai-video-status" id="ks-ai-transcript-status">⏳ ${t.noTranscript}</div>
+          <div class="ks-ai-video-title" id="ks-ai-video-title" dir="auto"></div>
+          <div class="ks-ai-video-status" id="ks-ai-transcript-status" role="status">${t.noTranscript} ⏳</div>
+          <span id="ks-ai-channel" hidden></span>
         </div>
+        <a class="ks-ai-video-link" id="ks-ai-video-link" target="_blank" rel="noreferrer">${t.openVideo} ↗</a>
       </div>
 
       <div class="ks-ai-chat" id="ks-ai-chat"></div>
@@ -3735,10 +3904,13 @@ function ensureAiUi() {
       </div>
       
       <div class="ks-ai-input-area">
+        <div class="ks-ai-prompts">
+          ${t.prompts.map(prompt => `<button type="button">${prompt}</button>`).join('')}
+        </div>
         <div class="ks-ai-input-row">
-          <button class="ks-ai-plus" id="ks-ai-plus" type="button" title="Actions">➕</button>
-          <input id="ks-ai-input" type="text" placeholder="${t.askAboutVideo}" autocomplete="off">
-          <button class="ks-ai-send" id="ks-ai-send" type="button" title="Send">➤</button>
+          <button class="ks-ai-plus" id="ks-ai-plus" type="button" title="${t.actions}" aria-label="${t.actions}">+</button>
+          <input id="ks-ai-input" dir="auto" type="text" placeholder="${t.askAboutVideo}" autocomplete="off">
+          <button class="ks-ai-send" id="ks-ai-send" type="button" title="${t.send}" aria-label="${t.send}">↑</button>
         </div>
       </div>
       
@@ -3777,7 +3949,7 @@ function ensureAiUi() {
       --ks-ai-border: rgba(255, 255, 255, 0.1);
       --ks-ai-text: #f0f4f8;
       --ks-ai-muted: #8a96a3;
-      --ks-ai-accent: #6ee7b7;
+      --ks-ai-accent: #92baff;
       --ks-ai-accent-strong: #34d399;
       --ks-ai-accent-soft: rgba(110, 231, 183, 0.15);
       --ks-ai-shadow: rgba(0, 0, 0, 0.6);
@@ -3810,17 +3982,6 @@ function ensureAiUi() {
     #ks-ai-root[dir="rtl"] .ks-ai-model-select-wrap {
       flex-direction: row-reverse;
     }
-    #ks-ai-root[dir="rtl"] .ks-ai-input-row {
-      direction: rtl;
-    }
-    #ks-ai-root[dir="rtl"] .ks-ai-msg--user {
-      align-self: flex-start;
-      border-radius: 18px 18px 4px 18px;
-    }
-    #ks-ai-root[dir="rtl"] .ks-ai-msg--assistant {
-      align-self: flex-end;
-    }
-    
     .ks-ai-fab {
       width: 64px;
       height: 64px;
@@ -3852,14 +4013,14 @@ function ensureAiUi() {
       transform: translate(-50%, -50%) scale(0.96);
       width: min(900px, calc(100vw - 32px));
       max-width: calc(100vw - 32px);
-      height: min(95vh, 900px);
+      height: min(94vh, 780px);
       max-height: 95vh;
       display: flex;
       flex-direction: column;
-      background: linear-gradient(180deg, rgba(15, 22, 28, 0.98) 0%, rgba(10, 15, 19, 0.99) 100%);
+      background: #161617;
       border: 1px solid var(--ks-ai-border);
-      border-radius: 24px;
-      box-shadow: 0 25px 100px rgba(0, 0, 0, 0.9), 0 0 0 1px rgba(110, 231, 183, 0.2);
+      border-radius: 18px;
+      box-shadow: 0 20px 80px #0009;
       overflow: hidden;
       opacity: 0;
       pointer-events: none;
@@ -3887,45 +4048,27 @@ function ensureAiUi() {
       opacity: 1;
       pointer-events: auto;
     }
-    .ks-ai-header {
+    .ks-ai-header, .ks-ai-header-left, .ks-ai-model-selector {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      padding: 14px 18px;
-      background: linear-gradient(180deg, rgba(22, 32, 40, 0.98) 0%, rgba(16, 24, 30, 0.95) 100%);
-      border-bottom: 1px solid var(--ks-ai-border);
-      gap: 12px;
-      flex-shrink: 0;
+      min-width: 0;
+      gap: 10px;
     }
-    .ks-ai-header-left {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      flex: 1;
-    }
-    .ks-ai-title {
-      font-size: 1.25rem;
-      font-weight: 700;
-      background: linear-gradient(135deg, #6ee7b7 0%, #3b82f6 100%);
-      -webkit-background-clip: text;
-      -webkit-text-fill-color: transparent;
-      background-clip: text;
-    }
-    .ks-ai-model-selector {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
+    .ks-ai-header { justify-content: space-between; padding: 10px 20px; }
+    .ks-ai-title { font-size: 16px; font-weight: 600; }
+    .ks-ai-panel button { cursor: pointer; font-family: inherit; }
+    .ks-ai-panel button:disabled { cursor: wait; }
+    .ks-ai-panel button:focus-visible { outline: 2px solid #80aaff; outline-offset: 2px; }
     .ks-ai-model-selector select {
       flex: 1;
-      min-width: 180px;
-      max-width: 280px;
-      background: rgba(25, 38, 48, 0.95);
-      border: 2px solid rgba(110, 231, 183, 0.25);
+      min-width: 0;
+      width: min(36vw, 220px);
+      background: #232325;
+      border: 1px solid #414144;
       color: var(--ks-ai-text);
       border-radius: 10px;
       padding: 8px 32px 8px 14px;
-      font-size: 0.95rem;
+      font-size: 14px;
       font-weight: 500;
       cursor: pointer;
       appearance: none;
@@ -3938,13 +4081,16 @@ function ensureAiUi() {
       border-color: var(--ks-ai-accent);
     }
     .ks-ai-refresh-mini {
-      padding: 10px 12px;
-      background: rgba(110, 231, 183, 0.1);
-      border: 1px solid rgba(110, 231, 183, 0.2);
+      padding: 0;
+      width: 34px;
+      height: 34px;
+      flex: none;
+      background: #242425;
+      border: 1px solid #414144;
       border-radius: 10px;
       color: var(--ks-ai-accent);
       cursor: pointer;
-      font-size: 1.1rem;
+      font-size: 19px;
       transition: all 0.2s ease;
     }
     .ks-ai-refresh-mini:hover {
@@ -3952,7 +4098,10 @@ function ensureAiUi() {
       transform: rotate(180deg);
     }
     .ks-ai-provider-badge {
-      font-size: 0.85rem;
+      font-size: 13px;
+      max-width: 20vw;
+      overflow: hidden;
+      text-overflow: ellipsis;
       color: var(--ks-ai-accent);
       background: var(--ks-ai-accent-soft);
       padding: 6px 14px;
@@ -4109,123 +4258,87 @@ function ensureAiUi() {
       color: var(--ks-ai-muted);
     }
     .ks-ai-video {
-      display: grid;
-      grid-template-columns: auto 1fr;
-      gap: 14px;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--ks-ai-border);
-      background: linear-gradient(180deg, rgba(18, 27, 34, 0.8) 0%, rgba(13, 20, 25, 0.6) 100%);
-      flex-shrink: 0;
-    }
-    .ks-ai-video-thumb {
-      width: 80px;
-      height: 56px;
-      border-radius: 12px;
-      overflow: hidden;
-      background: rgba(10, 14, 17, 0.5);
-      display: none;
-      border: 1px solid rgba(255, 255, 255, 0.08);
-    }
-    .ks-ai-video-thumb img {
-      width: 100%;
-      height: 100%;
-      object-fit: cover;
-    }
-    .ks-ai-video-meta {
       display: flex;
-      flex-direction: column;
-      gap: 6px;
+      direction: ltr;
+      align-items: center;
+      flex: none;
+      margin: 0 20px;
+      gap: 16px;
+      padding: 15px;
+      background: #202021;
+      border: 1px solid #39393b;
+      border-radius: 14px;
     }
+    .ks-ai-video-thumb { width: 16%; max-width: 134px; aspect-ratio: 1.6; flex: none; }
+    .ks-ai-video-thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 9px; }
+    .ks-ai-video-meta { flex: 1; min-width: 0; line-height: 1.45; }
     .ks-ai-video-title {
-      font-size: 1.2rem;
-      font-weight: 700;
-      line-height: 1.5;
       display: -webkit-box;
       -webkit-line-clamp: 2;
       -webkit-box-orient: vertical;
       overflow: hidden;
+      font-size: 16px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
     }
-    .ks-ai-video-links {
-      display: flex;
-      gap: 12px;
-      align-items: center;
+    .ks-ai-video-status { margin-top: 6px; font-size: 13px; color: #adb1b6; }
+    .ks-ai-video-status.is-ready::before { content: '✓'; color: #43d797; margin-right: 7px; }
+    #ks-ai-channel:not([hidden]) {
+      display: inline-block;
+      max-width: 100%;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+      vertical-align: middle;
+      margin-top: 7px;
+      border-radius: 16px;
+      background: #29292b;
+      border: 1px solid #414145;
+      color: #bfc0c4;
+      font-size: 11px;
+      padding: 2px 8px;
     }
-    .ks-ai-video-link {
-      font-size: 0.8rem;
-      color: var(--ks-ai-accent);
-      text-decoration: none;
-      display: flex;
-      align-items: center;
-      gap: 4px;
-    }
-    .ks-ai-video-link:hover {
-      text-decoration: underline;
-    }
-    .ks-ai-video-status {
-      font-size: 0.8rem;
-      color: var(--ks-ai-muted);
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
+    .ks-ai-video-link { flex: none; font-size: 13px; color: #eee; text-decoration: none; }
+    .ks-ai-video-link:hover { text-decoration: underline; }
     .ks-ai-chat {
+      direction: ltr;
+      min-height: 0;
       flex: 1;
       display: flex;
       flex-direction: column;
-      gap: 12px;
-      padding: 16px;
+      gap: 20px;
+      padding: 20px;
       overflow-y: auto;
-      min-height: 0;
-      background: linear-gradient(180deg, rgba(12, 18, 23, 0.95) 0%, rgba(8, 12, 16, 0.98) 100%);
-    }
-    .ks-ai-chat::-webkit-scrollbar {
-      width: 10px;
-    }
-    .ks-ai-chat::-webkit-scrollbar-track {
-      background: rgba(255, 255, 255, 0.02);
-      border-radius: 10px;
-    }
-    .ks-ai-chat::-webkit-scrollbar-thumb {
-      background: rgba(110, 231, 183, 0.25);
-      border-radius: 10px;
-      border: 2px solid transparent;
-      background-clip: padding-box;
-    }
-    .ks-ai-chat::-webkit-scrollbar-thumb:hover {
-      background: rgba(110, 231, 183, 0.4);
+      scrollbar-width: thin;
+      scrollbar-color: #444 transparent;
     }
     .ks-ai-msg {
-      max-width: 90%;
-      padding: 14px 18px;
-      border-radius: 20px;
-      font-size: 1.05rem;
-      line-height: 1.7;
-      animation: ks-ai-rise 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-      word-wrap: break-word;
-      white-space: pre-wrap;
       display: flex;
+      flex: none;
       flex-direction: column;
-      gap: 8px;
-      box-shadow: 0 8px 30px rgba(0, 0, 0, 0.3);
+      max-width: 88%;
+      gap: 7px;
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
     }
     .ks-ai-msg__meta {
-      font-size: 0.85rem;
-      color: var(--ks-ai-muted);
+      order: 1;
+      color: #a1a1a9;
+      font-size: 12px;
       display: flex;
-      align-items: center;
-      gap: 10px;
-      opacity: 0.8;
-    }
-    .ks-ai-msg__meta .ks-ai-role {
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      font-weight: 700;
-      color: var(--ks-ai-accent);
+      gap: 8px;
+      justify-content: flex-start;
+      direction: ltr;
+      flex-direction: row-reverse;
     }
     .ks-ai-msg__content {
-      font-size: 1.15rem;
-      line-height: 1.9;
+      font-size: 16px;
+      line-height: 1.65;
+      text-align: start;
+      min-width: 0;
     }
+    .ks-ai-msg__content p { margin: 0; }
+    .ks-ai-msg__content p + p { margin-top: 10px; }
     .ks-ai-msg__content a {
       color: var(--ks-ai-accent);
       text-decoration: underline;
@@ -4289,19 +4402,46 @@ function ensureAiUi() {
       background: rgba(110, 231, 183, 0.05);
       border-radius: 0 8px 8px 0;
     }
-    .ks-ai-msg--user {
-      align-self: flex-end;
-      background: linear-gradient(135deg, rgba(110, 231, 183, 0.95) 0%, rgba(52, 211, 153, 0.95) 100%);
-      color: #0a1f15;
-      border-bottom-right-radius: 6px;
+    .ks-ai-msg--user { align-self: flex-end; }
+    .ks-ai-msg--assistant { align-self: flex-start; }
+    .ks-ai-msg--user .ks-ai-msg__content {
+      background: #2056db;
+      color: white;
+      border: 1px solid #3872f4;
+      border-radius: 16px 16px 5px 16px;
+      padding: 12px 14px;
     }
-    .ks-ai-msg--assistant {
-      align-self: flex-start;
-      background: linear-gradient(135deg, rgba(30, 41, 50, 0.98) 0%, rgba(20, 30, 38, 0.98) 100%);
-      color: var(--ks-ai-text);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-bottom-left-radius: 6px;
+    .ks-ai-msg--assistant .ks-ai-msg__content {
+      background: #222223;
+      border: 1px solid #39393b;
+      border-radius: 16px 16px 16px 5px;
+      padding: 12px 14px;
     }
+    .ks-ai-reply-tools { direction: ltr; display: flex; gap: 2px; }
+    .ks-ai-reply-tools button {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      width: 28px;
+      height: 28px;
+      color: #bfc1c7;
+      font-size: 21px;
+      border-radius: 7px;
+      position: relative;
+    }
+    .ks-ai-reply-tools button:hover { color: white; background: #353537; }
+    .ks-ai-copy:not(.is-copied)::before, .ks-ai-copy:not(.is-copied)::after {
+      content: '';
+      position: absolute;
+      width: 10px;
+      height: 11px;
+      border: 1px solid currentColor;
+      border-radius: 3px;
+      left: 6px;
+      top: 6px;
+    }
+    .ks-ai-copy:not(.is-copied)::after { left: 10px; top: 10px; background: #181819; }
+    .ks-ai-copy.is-copied::after { content: '✓'; color: #43d797; }
     .ks-ai-msg--system {
       align-self: center;
       background: rgba(20, 30, 36, 0.7);
@@ -4344,89 +4484,51 @@ function ensureAiUi() {
     }
     .ks-ai-typing-dots span:nth-child(2) { animation-delay: 0.15s; }
     .ks-ai-typing-dots span:nth-child(3) { animation-delay: 0.3s; }
-    .ks-ai-status-row {
-      padding: 8px 20px;
-      min-height: 24px;
-      background: rgba(10, 15, 19, 0.8);
-      border-top: 1px solid rgba(255, 255, 255, 0.05);
+    .ks-ai-status-row { text-align: center; font-size: 13px; color: #aaa; }
+    .ks-ai-status:not(:empty) { display: block; padding: 4px 14px 8px; }
+    .ks-ai-status.is-error { color: #ffaba9; }
+    .ks-ai-input-area { padding: 16px 20px 20px; border-top: 1px solid #303033; }
+    .ks-ai-prompts, .ks-ai-input-row { display: flex; align-items: center; gap: 12px; }
+    .ks-ai-prompts { gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    #ks-ai-root[dir="ltr"] .ks-ai-prompts { justify-content: flex-end; }
+    .ks-ai-prompts button, .ks-ai-plus, .ks-ai-input-row input {
+      background: #242425;
+      color: #f3f3f5;
+      border: 1px solid #424245;
+      border-radius: 30px;
     }
-    .ks-ai-status {
-      font-size: 0.85rem;
-      color: var(--ks-ai-muted);
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .ks-ai-status.is-error {
-      color: #f87171;
-    }
-    .ks-ai-status.is-success {
-      color: #6ee7b7;
-    }
-    .ks-ai-input-area {
-      padding: 14px 18px 18px;
-      background: linear-gradient(180deg, rgba(12, 18, 23, 0.9) 0%, rgba(8, 12, 16, 0.95) 100%);
-      border-top: 1px solid var(--ks-ai-border);
-      flex-shrink: 0;
-    }
-    .ks-ai-input-row {
-      display: grid;
-      grid-template-columns: 44px 1fr 44px;
-      gap: 10px;
-      align-items: center;
-    }
+    .ks-ai-prompts button { font-size: 13px; padding: 4px 12px; line-height: 1.5; }
+    .ks-ai-prompts button:hover, .ks-ai-plus:hover { background: #373739; }
+    .ks-ai-input-row { direction: ltr; }
     .ks-ai-input-row input {
-      border-radius: 16px;
-      border: 2px solid rgba(255, 255, 255, 0.12);
-      padding: 12px 16px;
-      background: rgba(25, 38, 48, 0.95);
-      color: var(--ks-ai-text);
-      font-size: 1.05rem;
-      transition: all 0.2s ease;
-    }
-    .ks-ai-input-row input:focus {
-      outline: none;
-      border-color: var(--ks-ai-accent);
-      box-shadow: 0 0 0 4px rgba(110, 231, 183, 0.1);
-    }
-    .ks-ai-input-row input::placeholder {
-      color: var(--ks-ai-muted);
-      opacity: 0.7;
-    }
-    .ks-ai-plus,
-    .ks-ai-send {
-      width: 44px;
+      flex: 1;
+      min-width: 0;
+      padding: 0 16px;
       height: 44px;
-      border-radius: 14px;
-      border: none;
-      cursor: pointer;
-      background: rgba(35, 48, 58, 0.95);
-      color: var(--ks-ai-text);
-      font-weight: 600;
-      font-size: 1.2rem;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: all 0.2s ease;
+      font: inherit;
     }
-    .ks-ai-plus:hover {
-      background: rgba(110, 231, 183, 0.15);
-      transform: scale(1.05);
+    #ks-ai-root[dir="rtl"] .ks-ai-input-row input:placeholder-shown { text-align: right; }
+    .ks-ai-input-row input::placeholder { color: #a0a1ac; }
+    .ks-ai-input-row input:focus { outline: 1px solid #477bec; }
+    .ks-ai-plus, .ks-ai-send {
+      width: 43px;
+      height: 43px;
+      flex: none;
+      padding: 0;
+      display: grid;
+      place-items: center;
+      font-size: 26px;
+      line-height: 1;
     }
-    .ks-ai-send {
-      background: linear-gradient(135deg, #6ee7b7 0%, #34d399 100%);
-      color: #0a1f15;
-      box-shadow: 0 4px 16px rgba(110, 231, 183, 0.3);
-    }
-    .ks-ai-send:hover {
-      transform: scale(1.05);
-      box-shadow: 0 6px 20px rgba(110, 231, 183, 0.4);
-    }
+    .ks-ai-send { color: white; border: 0; border-radius: 50%; background: #326ef1; }
+    .ks-ai-send:hover { background: #4781ff; }
     .ks-ai-actions {
       position: absolute;
       left: 20px;
       right: 20px;
-      bottom: 90px;
+      bottom: 76px;
+      max-height: calc(100% - 96px);
+      overflow-y: auto;
       background: rgba(12, 18, 23, 0.98);
       border: 1px solid rgba(255, 255, 255, 0.1);
       border-radius: 20px;
@@ -4579,14 +4681,22 @@ function ensureAiUi() {
       .ks-ai-actions {
         grid-template-columns: 1fr;
       }
-      .ks-ai-actions-divider {
-        grid-column: 1;
-      }
-      }
-      .ks-ai-actions {
-        grid-template-columns: 1fr;
-      }
+      .ks-ai-actions-divider { grid-column: 1; }
     }
+    @media (max-width: 560px), (max-height: 540px) {
+      .ks-ai-panel { width: calc(100vw - 16px); max-width: 100vw; height: 96dvh; max-height: 96dvh; }
+      .ks-ai-header, .ks-ai-input-area, .ks-ai-chat { padding: 10px; }
+      .ks-ai-video { margin: 0 10px; gap: 9px; padding: 8px; }
+      .ks-ai-video-title { font-size: 13px; -webkit-line-clamp: 1; }
+      .ks-ai-video-link, .ks-ai-video-status { font-size: 11px; }
+      #ks-ai-channel:not([hidden]), .ks-ai-provider-badge { display: none; }
+      .ks-ai-prompts { flex-wrap: nowrap; overflow-x: auto; margin-bottom: 9px; gap: 5px; }
+      #ks-ai-root[dir="ltr"] .ks-ai-prompts { justify-content: flex-start; }
+      .ks-ai-prompts button { white-space: nowrap; font-size: 12px; padding: 4px 8px; }
+      .ks-ai-msg { max-width: 95%; }
+      .ks-ai-input-row { gap: 6px; }
+    }
+    .ks-ai-settings:not([hidden]) { position: absolute; inset: 60px 0 0; max-height: none; background: #1c1c1e; z-index: 3; }
   `;
 
   (document.head || document.documentElement).appendChild(style);
@@ -4605,6 +4715,7 @@ function ensureAiUi() {
     settingsPanel: root.querySelector('#ks-ai-settings'),
     provider: root.querySelector('#ks-ai-provider'),
     apiKey: root.querySelector('#ks-ai-key'),
+    g4fKey: root.querySelector('#ks-ai-g4f-key'),
     baseUrl: root.querySelector('#ks-ai-base'),
     imageProvider: root.querySelector('#ks-ai-image-provider'),
     imageModel: root.querySelector('#ks-ai-image-model'),
@@ -4614,6 +4725,7 @@ function ensureAiUi() {
     context: root.querySelector('#ks-ai-context'),
     outputLanguage: root.querySelector('#ks-ai-lang'),
     transcriptStatus: root.querySelector('#ks-ai-transcript-status'),
+    channel: root.querySelector('#ks-ai-channel'),
     videoTitle: root.querySelector('#ks-ai-video-title'),
     videoLink: root.querySelector('#ks-ai-video-link'),
     videoThumbWrap: root.querySelector('#ks-ai-video-thumb-wrap'),
@@ -4674,10 +4786,16 @@ function ensureAiUi() {
     setAiStatus('Chat cleared.', 'success');
   });
   aiUi.provider.addEventListener('change', () => {
+    aiUi.model.value = AI_MODEL_AUTO;
     updateAiProviderFields();
     const settingsToSave = readAiSettingsFromUi();
     saveAiSettings(settingsToSave);
     refreshModelsForProvider(settingsToSave.provider, settingsToSave, settingsToSave.model);
+  });
+  aiUi.g4fKey.addEventListener('change', () => {
+    const prefs = readAiSettingsFromUi();
+    saveAiSettings(prefs);
+    refreshModelsForProvider(prefs.provider, prefs, prefs.model);
   });
   aiUi.apiKey.addEventListener('change', () => {
     const settingsToSave = readAiSettingsFromUi();
@@ -4718,6 +4836,9 @@ function ensureAiUi() {
     }
   });
   aiUi.plus.addEventListener('click', () => toggleAiActionsMenu());
+  root.querySelectorAll('.ks-ai-prompts button').forEach(button => {
+    button.addEventListener('click', () => runAiChat(button.textContent));
+  });
   aiUi.send.addEventListener('click', () => runAiChat());
   aiUi.input.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -4798,7 +4919,7 @@ function populateAiOptions() {
 function updateModelSelectOptions(models, selectedModel) {
   if (!aiUi) return;
   const t = getAiUiLang();
-  const uniqueModels = dedupeList(models || []);
+  const uniqueModels = dedupeList(models || []).filter(model => model !== AI_MODEL_AUTO);
   aiUi.model.innerHTML = '';
   const autoOption = document.createElement('option');
   autoOption.value = AI_MODEL_AUTO;
@@ -4875,6 +4996,7 @@ async function refreshModelsForProvider(providerId, settingsToUse, selectedModel
   if (!aiUi) return;
   setAiSettingsStatus('Loading models...');
   const models = await fetchModelsForProvider(providerId, settingsToUse);
+  if (!aiUi || aiUi.provider.value !== providerId) return;
   aiState.modelsByProvider[providerId] = models;
   updateModelSelectOptions(models, selectedModel || settingsToUse.model);
   if (models.length > 0) {
@@ -4888,6 +5010,7 @@ function applyAiSettingsToUi(settingsToUse) {
   if (!aiUi) return;
   aiUi.provider.value = settingsToUse.provider;
   aiUi.model.value = settingsToUse.model;
+  aiUi.g4fKey.value = settingsToUse.g4fKey || '';
   aiUi.apiKey.value = settingsToUse.apiKey;
   aiUi.baseUrl.value = settingsToUse.baseUrl;
   aiUi.imageProvider.value = settingsToUse.imageProvider || AI_IMAGE_PROVIDER_AUTO;
@@ -4897,8 +5020,7 @@ function applyAiSettingsToUi(settingsToUse) {
   aiUi.context.value = settingsToUse.contextMode;
 
   // Apply RTL for Arabic and Kurdish
-  const lang = normalizeLang(settings.Tolanguagevalue);
-  const isRtl = lang === 'ar' || lang === 'ckb' || lang === 'fa' || lang === 'ur';
+  const isRtl = getAiUiLang() !== AI_UI_LANG.en;
   aiUi.root.setAttribute('dir', isRtl ? 'rtl' : 'ltr');
 
   // Update UI translations
@@ -4917,7 +5039,6 @@ function updateAiUiTranslations() {
 
   // Update placeholders and labels
   if (aiUi.input) aiUi.input.placeholder = t.askAboutVideo;
-  if (aiUi.providerBadge) aiUi.providerBadge.textContent = getProviderById(aiUi.provider.value)?.label || t.auto;
 
   // Update buttons with data attributes
   const refreshBtn = aiUi.root.querySelector('#ks-ai-refresh-models');
@@ -4936,6 +5057,7 @@ function readAiSettingsFromUi() {
     provider: aiUi.provider.value,
     model: aiUi.model.value,
     apiKey: aiUi.apiKey.value.trim(),
+    g4fKey: aiUi.g4fKey.value.trim(),
     baseUrl: aiUi.baseUrl.value.trim(),
     imageProvider: aiUi.imageProvider.value,
     imageModel: (aiUi.imageModel.value || AI_IMAGE_MODEL_AUTO).trim(),
@@ -4951,6 +5073,9 @@ function updateAiProviderFields() {
   const provider = getProviderById(providerId);
   if (!provider) return;
   const isAuto = providerId === AI_PROVIDER_AUTO;
+  aiUi.providerBadge.textContent = provider.label;
+  aiUi.g4fKey.parentElement.style.display = isAuto || providerId === 'g4f' ? '' : 'none';
+  aiUi.root.querySelector('#ks-ai-api-section').style.display = providerId === 'g4f' ? 'none' : '';
   const isCustom = providerId === 'custom';
   aiUi.baseUrl.disabled = !isAuto && !isCustom;
   aiUi.apiKey.disabled = (!isAuto && !isCustom && !provider.requiresKey);
@@ -5011,14 +5136,8 @@ function setAiSettingsStatus(text, type = 'info') {
 
 function setAiTranscriptStatus(text) {
   if (!aiUi) return;
-  const t = getAiUiLang();
-  // Add emoji prefixes for common states
-  const statusMap = {
-    [AI_NO_TRANSCRIPT_TEXT]: `⏳ ${t.noTranscript}`,
-    'Loading transcript...': `⏳ ${t.loading}`,
-    'Loaded': `✅ `
-  };
-  aiUi.transcriptStatus.textContent = statusMap[text] || text;
+  aiUi.transcriptStatus.classList.toggle('is-ready', text.startsWith(getAiUiLang().captionsLoaded));
+  aiUi.transcriptStatus.textContent = text;
 }
 
 function setAiBusy(isBusy) {
@@ -5030,7 +5149,8 @@ function setAiBusy(isBusy) {
     aiUi.actionImageAnalyze,
     aiUi.clear,
     aiUi.send,
-    aiUi.plus
+    aiUi.plus,
+    ...aiUi.root.querySelectorAll('.ks-ai-prompts button, .ks-ai-retry')
   ];
   buttons.forEach((button) => {
     button.disabled = isBusy;
@@ -5070,7 +5190,7 @@ function createMessageMeta(role) {
   meta.className = 'ks-ai-msg__meta';
   const roleLabel = document.createElement('span');
   roleLabel.className = 'ks-ai-role';
-  roleLabel.textContent = role === 'user' ? 'You' : role === 'assistant' ? 'AI' : 'System';
+  roleLabel.textContent = role === 'user' ? getAiUiLang().you : role === 'assistant' ? 'AI' : 'System';
   const time = document.createElement('span');
   time.textContent = formatChatTime();
   meta.appendChild(roleLabel);
@@ -5111,7 +5231,7 @@ function appendChatMessage(role, text, options = {}) {
   const message = document.createElement('div');
   message.className = `ks-ai-msg ks-ai-msg--${role}`;
   message.setAttribute('dir', 'auto');
-  if (!options.hideMeta) {
+  if (!options.hideMeta && role === 'user') {
     message.appendChild(createMessageMeta(role));
   }
   const content = document.createElement('div');
@@ -5128,6 +5248,41 @@ function appendChatMessage(role, text, options = {}) {
     renderMessageContent(content, text);
   }
   message.appendChild(content);
+  if (role === 'assistant' && !options.typing) {
+    const t = getAiUiLang();
+    const tools = document.createElement('div');
+    tools.className = 'ks-ai-reply-tools';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.title = t.copy;
+    copy.setAttribute('aria-label', t.copy);
+    copy.className = 'ks-ai-copy';
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(content.innerText);
+        copy.classList.add('is-copied');
+        copy.title = t.copied;
+        setTimeout(() => {
+          copy.classList.remove('is-copied');
+          copy.title = t.copy;
+        }, 1500);
+      } catch {
+        setAiStatus(t.copyFailed, 'error');
+      }
+    });
+    tools.appendChild(copy);
+    if (options.question) {
+      const retry = document.createElement('button');
+      retry.className = 'ks-ai-retry';
+      retry.type = 'button';
+      retry.title = t.retry;
+      retry.setAttribute('aria-label', t.retry);
+      retry.textContent = '↻';
+      retry.addEventListener('click', () => runAiChat(options.question, message));
+      tools.appendChild(retry);
+    }
+    message.appendChild(tools);
+  }
   aiUi.chat.appendChild(message);
   scrollChatToBottom();
   return message;
@@ -5184,31 +5339,6 @@ function appendSystemMessage(text, action) {
 
 function appendTypingMessage() {
   return appendChatMessage('assistant', '', { typing: true });
-}
-
-function appendVideoIntroMessage(info) {
-  if (!aiUi || !info) return;
-  const message = document.createElement('div');
-  message.className = 'ks-ai-msg ks-ai-msg--system';
-  message.setAttribute('dir', 'auto');
-  message.appendChild(createMessageMeta('system'));
-  const title = document.createElement('div');
-  title.textContent = info.title || 'Video';
-  const link = document.createElement('a');
-  link.href = info.url || '#';
-  link.textContent = 'Open video';
-  link.target = '_blank';
-  link.rel = 'noreferrer';
-  link.style.color = 'inherit';
-  link.style.display = 'block';
-  link.style.marginTop = '4px';
-  const content = document.createElement('div');
-  content.className = 'ks-ai-msg__content';
-  content.appendChild(title);
-  content.appendChild(link);
-  message.appendChild(content);
-  aiUi.chat.appendChild(message);
-  scrollChatToBottom();
 }
 
 function getMetaContent(selector) {
@@ -5380,6 +5510,8 @@ function getVideoMetadata() {
   }
   return {
     title: title.trim(),
+    channel: document.querySelector('ytd-watch-metadata #channel-name a')?.textContent.trim()
+      || getMetaContent('meta[name="author"]') || getMetaContent('meta[property="og:site_name"]'),
     url,
     thumbnail
   };
@@ -5387,6 +5519,8 @@ function getVideoMetadata() {
 
 function updateVideoHeader(info) {
   if (!aiUi) return;
+  aiUi.channel.textContent = info?.channel || '';
+  aiUi.channel.hidden = !info?.channel;
   aiUi.videoTitle.textContent = info?.title || 'Video';
   if (info?.url) {
     aiUi.videoLink.href = info.url;
@@ -5410,9 +5544,12 @@ function resetAiStateForNewVideo() {
   aiState.noTranscriptNotice = false;
   aiState.lastAction = null;
   aiState.lastVideoUrl = window.location.href;
+  // Abandon any transcript load still running for the previous video.
+  aiState.generation++;
+  aiState.isLoadingTranscript = false;
   if (aiUi) {
     clearAiChat();
-    setAiTranscriptStatus('No transcript loaded');
+    setAiTranscriptStatus(`${getAiUiLang().noTranscript} ⏳`);
     updateVideoHeader(getVideoMetadata());
     if (aiUi.panel?.classList.contains('is-open')) {
       loadAiTranscript(true);
@@ -5429,38 +5566,40 @@ async function loadAiTranscript(force = false) {
   }
 
   aiState.isLoadingTranscript = true;
-  setAiStatus('Loading transcript...');
+  const generation = aiState.generation;
+  const t = getAiUiLang();
+  setAiTranscriptStatus(`${t.loadingCaptions} ⏳`);
+  setAiStatus(t.loadingCaptions);
   const info = getVideoMetadata();
-  const shouldIntro = !aiState.videoInfo || aiState.videoInfo.url !== info.url;
   aiState.videoInfo = info;
   aiState.lastVideoUrl = currentUrl;
   updateVideoHeader(info);
-  if (shouldIntro) {
-    appendVideoIntroMessage(info);
-  }
+
 
   try {
     const loaded = (subtitles && subtitles.length) ? subtitles : await loadSubtitlesOnly();
+    if (generation !== aiState.generation) return null;
     if (!loaded || loaded.length === 0) {
-      setAiTranscriptStatus(AI_NO_TRANSCRIPT_TEXT);
+      setAiTranscriptStatus(`${t.noTranscript} ⏳`);
       if (!aiState.noTranscriptNotice) {
-        appendSystemMessage(AI_NO_TRANSCRIPT_TEXT);
+        appendSystemMessage(t.noTranscript);
         aiState.noTranscriptNotice = true;
       }
-      setAiStatus(AI_NO_TRANSCRIPT_TEXT, 'error');
+      setAiStatus(t.noTranscript, 'error');
       aiState.subtitles = null;
       return null;
     }
     aiState.subtitles = loaded;
-    setAiTranscriptStatus(`Loaded ${loaded.length} lines`);
-    setAiStatus('Transcript loaded.', 'success');
+    setAiTranscriptStatus(`${t.captionsLoaded} (${loaded.length})`);
+    setAiStatus('');
     return loaded;
   } catch (error) {
-    setAiTranscriptStatus(AI_NO_TRANSCRIPT_TEXT);
-    setAiStatus(`Failed to load transcript: ${error.message}`, 'error');
+    if (generation !== aiState.generation) return null;
+    setAiTranscriptStatus(`${t.noTranscript} ⏳`);
+    setAiStatus(t.captionLoadFailed, 'error');
     return null;
   } finally {
-    aiState.isLoadingTranscript = false;
+    if (generation === aiState.generation) aiState.isLoadingTranscript = false;
   }
 }
 
@@ -5886,20 +6025,20 @@ async function fetchModelsForProvider(providerId, settingsToUse) {
   const endpoint = resolveModelsEndpoint(providerId, settingsToUse);
   if (!endpoint) return getDefaultModels(providerId);
   const headers = {};
-  if (settingsToUse.apiKey && (providerId === 'openai' || providerId === 'custom')) {
-    headers.Authorization = `Bearer ${settingsToUse.apiKey}`;
-  }
+  const token = providerToken(providerId, settingsToUse);
+  if (token) headers.Authorization = `Bearer ${token}`;
   try {
     const response = await proxyFetch(endpoint, { headers });
     if (!response.ok) {
       console.warn(`[AI] Failed to fetch models for ${providerId}: HTTP ${response.status}`);
       return getDefaultModels(providerId);
     }
-    const data = await response.json();
-    const models = parseModelList(data);
-    // console.log(`[AI] Fetched ${models.length} models for ${providerId}`);
-    return models;
+    const body = (await response.text()).trim();
+    if (!body.startsWith('{') && !body.startsWith('[')) return getDefaultModels(providerId);
+    const models = parseModelList(JSON.parse(body));
+    return models.length ? models : getDefaultModels(providerId);
   } catch (error) {
+    if (error instanceof SyntaxError) return getDefaultModels(providerId);
     console.warn(`[AI] Error fetching models for ${providerId}:`, error.message);
     return getDefaultModels(providerId);
   }
@@ -5918,7 +6057,6 @@ function getDefaultModels(providerId) {
   const defaults = {
     pollinations: pollinationsModels,
     g4f: ['auto'],  // G4F.space uses 'auto' for automatic model selection
-    'g4f-dev': ['auto'],  // G4F.dev uses 'auto' for automatic model selection
     openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4-turbo', 'gpt-3.5-turbo'],
     custom: ['gpt-4o-mini', 'gpt-4o']
   };
@@ -5937,15 +6075,36 @@ function getModelCandidates(providerId, settingsToUse) {
   return candidates;
 }
 
+const aiRetryTimes = new Map();
+
+function providerRetryDelay(response, text) {
+  const header = response.headers?.get('retry-after')?.trim();
+  if (header) {
+    if (/^\d+$/.test(header)) return Number(header) * 1000;
+    const date = Date.parse(header);
+    if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  }
+  const seconds = text.match(/retry after\s+(\d+)\s*s/i);
+  if (seconds) return Number(seconds[1]) * 1000;
+  return response.status === 429 ? 30000 : 0;
+}
+
+function unavailableProvider(retryAt) {
+  const t = getAiUiLang();
+  const seconds = Math.ceil((retryAt - Date.now()) / 1000);
+  const error = new Error(seconds > 0 ? t.retryAfter.replace('{n}', seconds) : t.aiUnavailable);
+  error.retryAt = retryAt;
+  return error;
+}
+
 async function callAiProvider(providerId, payload, settingsToUse, modelId) {
   const endpoint = resolveProviderEndpoint(providerId, settingsToUse);
   if (!endpoint) {
     throw new Error('Provider endpoint is not configured.');
   }
   const headers = { 'Content-Type': 'application/json' };
-  if (settingsToUse.apiKey && (providerId === 'openai' || providerId === 'custom')) {
-    headers.Authorization = `Bearer ${settingsToUse.apiKey}`;
-  }
+  const token = providerToken(providerId, settingsToUse);
+  if (token) headers.Authorization = `Bearer ${token}`;
   // Pollinations requires Authorization header even without key
   if (providerId === 'pollinations') {
     headers.Authorization = 'Bearer pollinations-free';
@@ -5956,98 +6115,71 @@ async function callAiProvider(providerId, payload, settingsToUse, modelId) {
     ...payload
   };
 
-  // console.log(`[AI] Calling ${providerId} with model: ${body.model}`, 'Endpoint:', endpoint);
-
-  // Try proxyFetch first (for browser extension with background script)
-  // Fall back to direct fetch (for Android/Flutter or if proxy fails)
-  let response;
-  let text;
-  try {
-    // Check if chrome.runtime is available
-    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
-      // console.log('[AI] Trying proxyFetch...');
-      response = await proxyFetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body)
-      });
-      text = await response.text();
-      // console.log('[AI] Proxy response status:', response.status, 'ok:', response.ok, 'text length:', text.length);
-    } else {
-      throw new Error('Chrome runtime not available');
-    }
-  } catch (proxyError) {
-    // Fallback to direct fetch (for Android/Flutter environments)
-    console.warn('[AI] Proxy fetch failed, trying direct fetch:', proxyError.message);
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body)
-    });
-    text = await response.text();
-    // console.log('[AI] Direct response status:', response.status, 'ok:', response.ok, 'text length:', text.length);
-  }
-
-  // console.log('[AI] Response text preview:', text.substring(0, 200));
-
-  let data = null;
-  try {
-    data = JSON.parse(text);
-    // console.log('[AI] Parsed JSON. Choices:', data?.choices?.length, 'Model:', data?.model);
-  } catch (parseError) {
-    console.error('[AI] JSON parse error:', parseError.message);
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${text}`);
-    }
-    throw new Error('Unexpected response from provider.');
-  }
-
+  const options = { method: 'POST', headers, body: JSON.stringify(body) };
+  const useBackground = typeof chrome !== 'undefined' && chrome.runtime?.sendMessage;
+  const request = useBackground ? proxyFetch : fetch;
+  const response = await request(endpoint, options);
+  const text = (await response.text()).trim();
   if (!response.ok) {
-    const errorMessage = data?.error?.message || text;
-    console.error('[AI] Response not OK:', response.status, errorMessage);
-    throw new Error(`HTTP ${response.status}: ${errorMessage}`);
+    const delay = providerRetryDelay(response, text);
+    if (delay > 0) {
+      const retryAt = Date.now() + delay;
+      aiRetryTimes.set(endpoint, retryAt);
+      throw unavailableProvider(retryAt);
+    }
+  }
+
+  let data;
+  if (text.startsWith('{')) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      throw unavailableProvider();
+    }
+  }
+  if (providerId === 'g4f' && data?.error?.type === 'insufficient_credits') {
+    throw new Error(getAiUiLang().g4fCredits);
+  }
+  if (!response.ok || data?.error) {
+    const error = new Error(response.ok ? getAiUiLang().aiUnavailable : 'HTTP ' + response.status);
+    const detail = data?.error?.message || data?.error || '';
+    error.modelRejected = [400, 404, 422, 200].includes(response.status) &&
+      (data?.error?.code === 'model_not_found' || /invalid model|model.*(not allowed|not found|not available|unsupported|does not exist)/i.test(detail));
+    throw error;
   }
 
   const content = extractContent(data);
-  // console.log('[AI] Extracted content length:', content?.length);
-
-  if (!content) {
-    console.error('[AI] No content extracted. Data keys:', Object.keys(data));
-    throw new Error('No content returned from provider.');
-  }
+  if (typeof content !== 'string' || !content.trim()) throw unavailableProvider();
   return content.trim();
 }
 
-async function callProviderWithModels(providerId, payload, settingsToUse, modelCandidates, modelLocked) {
-  // console.log(`[AI] Trying provider ${providerId} with models:`, modelCandidates);
-  let lastError = null;
-  for (const modelId of modelCandidates) {
-    // console.log(`[AI] Trying model: ${modelId}`);
+async function callProviderWithModels(providerId, payload, settingsToUse) {
+  const endpoint = resolveProviderEndpoint(providerId, settingsToUse);
+  const retryAt = aiRetryTimes.get(endpoint);
+  if (retryAt > Date.now()) throw unavailableProvider(retryAt);
+  aiRetryTimes.delete(endpoint);
+
+  const models = getModelCandidates(providerId, settingsToUse);
+  if (settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO) {
+    models.unshift(settingsToUse.model);
+  }
+  for (const model of new Set(models)) {
     try {
-      const result = await callAiProvider(providerId, payload, settingsToUse, modelId);
-      // console.log(`[AI] Model ${modelId} succeeded!`);
-      return result;
+      return await callAiProvider(providerId, payload, settingsToUse, model);
     } catch (error) {
-      lastError = error;
-      console.warn(`[AI] Model ${modelId} failed:`, error.message);
-      const msg = error.message?.toLowerCase() || '';
-      // If model is not allowed on this provider, try next model regardless of modelLocked
-      if (msg.includes('not allowed') || msg.includes('not found') || msg.includes('not available') || msg.includes('invalid model')) {
-        console.warn(`[AI] Model "${modelId}" not allowed on ${providerId}, trying next...`);
-        continue;
-      }
-      // For other errors, respect modelLocked setting
-      if (modelLocked) {
-        // console.log('[AI] modelLocked is true, stopping model loop');
-        break;
-      }
+      // Only a model-specific rejection warrants another request to this provider.
+      const lockedInAuto = settingsToUse.provider === AI_PROVIDER_AUTO &&
+        settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO;
+      if (!error.modelRejected || lockedInAuto) throw error;
     }
   }
-  console.error(`[AI] All models failed for provider: ${providerId}`);
-  throw lastError || new Error('All models failed for provider: ' + providerId);
+  throw unavailableProvider();
 }
 
 async function callAiWithFallback(payload, settingsToUse) {
+  if (settingsToUse.provider === 'g4f') {
+    return callProviderWithModels('g4f', payload, settingsToUse);
+  }
   try {
     const laravel = await sendBackgroundMessage({
       type: 'API_CHAT',
@@ -6063,48 +6195,28 @@ async function callAiWithFallback(payload, settingsToUse) {
   }
 
   const providerId = settingsToUse.provider;
-  const modelLocked = settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO;
-
-  // console.log(`[AI] callAiWithFallback called. Provider: ${providerId}, modelLocked: ${modelLocked}, selected model: ${settingsToUse.model}`);
-
   if (providerId !== AI_PROVIDER_AUTO) {
-    // console.log(`[AI] Using specific provider: ${providerId}`);
-    const modelCandidates = modelLocked ? [settingsToUse.model] : getModelCandidates(providerId, settingsToUse);
-    // console.log(`[AI] Model candidates for ${providerId}:`, modelCandidates);
-    try {
-      return await callProviderWithModels(providerId, payload, settingsToUse, modelCandidates, modelLocked);
-    } catch (error) {
-      // If model not allowed and user selected specific model, try other models from this provider
-      const msg = error.message?.toLowerCase() || '';
-      if (modelLocked && (msg.includes('not allowed') || msg.includes('not found') || msg.includes('not available'))) {
-        console.warn(`[AI] Selected model not allowed on ${providerId}, trying other models...`);
-        const allModels = getModelCandidates(providerId, settingsToUse);
-        return await callProviderWithModels(providerId, payload, settingsToUse, allModels, false);
-      }
-      throw error;
-    }
+    return callProviderWithModels(providerId, payload, settingsToUse);
   }
 
   const order = [];
   if (settingsToUse.baseUrl) order.push('custom');
   if (settingsToUse.apiKey) order.push('openai');
-  order.push('pollinations', 'g4f', 'g4f-dev');
+  if (settingsToUse.g4fKey) order.push('g4f');
+  order.push('pollinations');
+  if (!settingsToUse.g4fKey) order.push('g4f');
 
-  // console.log(`[AI] Auto mode. Trying providers in order:`, order);
-
-  const errors = [];
+  let earliestRetry;
   for (const candidate of order) {
-    // console.log(`[AI] Trying provider: ${candidate}`);
     try {
-      const modelCandidates = modelLocked ? [settingsToUse.model] : getModelCandidates(candidate, settingsToUse);
-      // console.log(`[AI] Model candidates for ${candidate}:`, modelCandidates);
-      return await callProviderWithModels(candidate, payload, settingsToUse, modelCandidates, modelLocked);
+      return await callProviderWithModels(candidate, payload, settingsToUse);
     } catch (error) {
-      console.warn(`[AI] ${candidate} failed:`, error.message);
-      errors.push(`${candidate}: ${error.message}`);
+      if (error.retryAt && (!earliestRetry || error.retryAt < earliestRetry)) {
+        earliestRetry = error.retryAt;
+      }
     }
   }
-  throw new Error('All providers failed. Errors: ' + errors.join('; '));
+  throw unavailableProvider(earliestRetry);
 }
 
 function handleAiError(error, settingsToUse, contextLabel) {
@@ -6117,7 +6229,7 @@ function handleAiError(error, settingsToUse, contextLabel) {
   };
   const message = `${messages[contextLabel] || contextLabel}: ${error.message}`;
   setAiStatus(message, 'error');
-  if (settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO) {
+  if (!error.retryAt && settingsToUse.model && settingsToUse.model !== AI_MODEL_AUTO) {
     appendSystemMessage(t.useAutoModel, {
       label: t.useAuto,
       onClick: () => setModelToAuto()
@@ -6279,15 +6391,15 @@ async function runAiSummary() {
   }
 }
 
-async function runAiChat() {
-  if (!aiUi) return;
-  const question = aiUi.input.value.trim();
+async function runAiChat(prompt, retryMessage) {
+  if (!aiUi || aiUi.send.disabled) return;
+  const question = prompt || aiUi.input.value.trim();
   if (!question) {
     setAiStatus('Please enter a question.', 'error');
     return;
   }
-  aiUi.input.value = '';
-  appendChatMessage('user', question);
+  if (!prompt) aiUi.input.value = '';
+  if (!retryMessage) appendChatMessage('user', question);
   setAiBusy(true);
   setAiStatus('Sending...');
   const typing = appendTypingMessage();
@@ -6312,7 +6424,7 @@ async function runAiChat() {
         .map((line) => normalizeSubtitleText(line))
         .join('\n');
       if (!contextText) {
-        setAiStatus('No current subtitle found. Play the video first.', 'error');
+        setAiStatus(getAiUiLang().playForCaption, 'error');
         if (typing) typing.remove();
         return;
       }
@@ -6330,13 +6442,13 @@ Question: ${question}`
       }
       const transcriptText = buildTranscriptText(list);
       if (!transcriptText) {
-        setAiStatus('No transcript text found.', 'error');
+        setAiStatus(getAiUiLang().noTranscript, 'error');
         if (typing) typing.remove();
         return;
       }
       const chunks = chunkTranscript(transcriptText, 6000);
       if (chunks.length > 1) {
-        setAiStatus(`Sending ${chunks.length} transcript parts...`);
+        setAiStatus(`${getAiUiLang().sendingCaptionParts} (${chunks.length})…`);
       }
       chunks.forEach((chunk, index) => {
         messages.push({
@@ -6349,9 +6461,14 @@ ${chunk}`
 
     const response = await callAiWithFallback({ messages }, settingsToUse);
     if (typing) typing.remove();
-    appendChatMessage('assistant', response);
+    if (retryMessage) {
+      renderMessageContent(retryMessage.querySelector('.ks-ai-msg__content'), response);
+      retryMessage.scrollIntoView({ block: 'nearest' });
+    } else {
+      appendChatMessage('assistant', response, { question });
+    }
     setAiOutput(response);
-    setAiStatus('Answer ready.', 'success');
+    setAiStatus('');
   } catch (error) {
     if (typing) typing.remove();
     handleAiError(error, readAiSettingsFromUi(), 'Chat');
@@ -6375,7 +6492,7 @@ async function runAiImprove() {
     }
     const context = getCurrentSubtitleContext();
     if (!context?.current?.text) {
-      setAiStatus('No current subtitle found. Play the video first.', 'error');
+      setAiStatus(getAiUiLang().playForCaption, 'error');
       if (typing) typing.remove();
       return;
     }
@@ -6592,28 +6709,11 @@ function startCaptionObserver(container) {
 
 // force YouTube to request subtitles (by clicking the CC button)
 function reloadSubtitles() {
-  // console.log('[KCFS] Reloading subtitles...');
-  // We are waiting longer to allow YouTube to generate POT tokens.
-  setTimeout(() => {
-    const ccButton = document.querySelector('.ytp-subtitles-button');
-    if (ccButton) {
-      const isPressed = ccButton.getAttribute('aria-pressed') === 'true';
-      // console.log('[KCFS] CC button found, current state:', isPressed);
-
-      // If the button is active, we reactivate it
-      if (isPressed) {
-        ccButton.click(); // Stop
-        setTimeout(() => ccButton.click(), 800); // Running (We wait longer for the POT)
-      } else {
-        // If it's not enabled, we enable it
-        ccButton.click();
-      }
-
-      // console.log('[KCFS] CC button clicked to reload subtitles');
-    } else {
-      // console.log('[KCFS] CC button not found');
-    }
-  }, 2500);
+  if (!settings.translationEnabled) return;
+  subtitleFetchRequestId++; // drop results fetched with the previous settings
+  main();
+  // main() cleans up first, which restores the native captions.
+  setNativeYouTubeCaptionsHidden(true);
 }
 
 const currentPreviewBtn = document.querySelector('button[class*="current-preview-row"]'); // From current page

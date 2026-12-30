@@ -13,6 +13,8 @@ const INCLUDE = [
   'manifest.json',
   'popup.html',
   'popup.js',
+  'privacy.html',
+  'terms.html',
   'src/background.js',
   'src/content.js',
   'src/injector.js',

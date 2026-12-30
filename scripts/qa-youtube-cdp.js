@@ -474,6 +474,8 @@ async function main() {
     }
 
     await attachSw();
+    // A fresh profile has not accepted the privacy policy, so nothing would run.
+    await swEval(`chrome.storage.local.set({ privacyConsent: 1 })`);
     const created = await send('Target.createTarget', { url: WITH_CAPTIONS });
     const attached = await send('Target.attachToTarget', {
       targetId: created.targetId,

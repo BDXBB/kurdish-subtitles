@@ -55,6 +55,10 @@
     input:checked + .slider { background-color: #4caf50; }
     input:checked + .slider:before { transform: translateX(26px); }
 
+    input:indeterminate + .slider { background-color: #997124; }
+    input:indeterminate + .slider:before { transform: translateX(13px); }
+    .accordion-content .switch { flex-shrink: 0; }
+
      /* Accordion */
     .accordion-header {
       cursor: pointer;
@@ -171,6 +175,18 @@
       padding: 6px;
       border-radius: 4px;
     }
+    #consent { text-align: center; line-height: 1.7; }
+    #consent-accept { background-color: #4caf50; width: 100%; }
+    .legal-links {
+      display: flex;
+      justify-content: center;
+      gap: 16px;
+      margin-top: 14px;
+      padding-top: 8px;
+      border-top: 1px solid #555;
+      font-size: 12px;
+    }
+    .legal-links a { color: #6cc070; }
     #restore-code {
       min-width: 100%;
       box-sizing: border-box;
@@ -180,6 +196,13 @@
 </head>
 <body>
   <h4 style="text-align: center;">Subtitle Translator</h4>
+
+  <div id="consent" hidden>
+    <p data-i18n="consent-text">To translate subtitles, the video ID and caption text are sent to our server and to translation services. Please read and accept the Privacy Policy and Terms.</p>
+    <button type="button" id="consent-accept" data-i18n="consent-accept">I agree</button>
+  </div>
+
+  <div id="app" hidden>
   <div class="Contener-setting">
     <label for="toggles-tr" data-i18n="label-translate">Enable Translation</label>
     <label class="switch">
@@ -188,23 +211,9 @@
     </label>
   </div>
   <div class="Contener-setting">
-    <label for="toggle-ai">AI Tools</label>
+    <label for="toggle-ai" data-i18n="ai-tools">AI tools</label>
     <label class="switch">
       <input type="checkbox" id="toggle-ai">
-      <span class="slider"></span>
-    </label>
-  </div>
-  <div class="Contener-setting">
-    <label for="toggle-server-translate">Server translation</label>
-    <label class="switch">
-      <input type="checkbox" id="toggle-server-translate">
-      <span class="slider"></span>
-    </label>
-  </div>
-  <div class="Contener-setting">
-    <label for="toggle-client-fallback">Fallback translation</label>
-    <label class="switch">
-      <input type="checkbox" id="toggle-client-fallback">
       <span class="slider"></span>
     </label>
   </div>
@@ -246,6 +255,14 @@
     </select>
     </div>
 
+      <div class="Contener-setting">
+        <label for="toggle-quality" data-i18n="quality">Improve quality and usability</label>
+        <label class="switch">
+          <input type="checkbox" id="toggle-quality" disabled>
+          <span class="slider"></span>
+        </label>
+      </div>
+
       <label for="api-key-input">Google API Key (Optional)</label>
       <p data-i18n="api-key-descrip">In Case Your IP Got Banned You Can Use Your Own Api Key For Google translation</p>
       <input type="text" id="api-key-input" placeholder="Enter your key here" autocomplete="off">
@@ -281,6 +298,12 @@
       <div id="seats-list"></div>
     </div>
     <p class="premium-error" id="premium-error"></p>
+  </div>
+  </div>
+
+  <div class="legal-links">
+    <a href="terms.html" target="_blank" data-i18n="terms-link">Terms of Use</a>
+    <a href="privacy.html" target="_blank" data-i18n="privacy-link">Privacy Policy</a>
   </div>
 
   <script src="src/platform/config.js"></script>

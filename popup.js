@@ -2,6 +2,8 @@
 //
 const translations = {
   en: {
+    "ai-tools": "AI tools",
+    "quality": "Improve quality and usability",
     "label-translate": "Enable Translation",
     "label-language": "Translate To",
     "change-language": "Language",
@@ -10,9 +12,15 @@ const translations = {
     "api-key-descrip": "In Case Your IP Got Banned You Can Use Your Own Api Key For Google translation",
     "delete-btn": "Delete",
     "save-btn": "Save",
-    "premium-title": "Premium"
+    "premium-title": "Premium",
+    "consent-text": "To translate subtitles, the video ID and caption text are sent to our server and to translation services. Please read and accept the Privacy Policy and Terms.",
+    "consent-accept": "I agree",
+    "terms-link": "Terms of Use",
+    "privacy-link": "Privacy Policy"
   },
   ckb: {
+    "ai-tools": "ئامرازەکانی زیرەکیی دەستکرد",
+    "quality": "باشترکردنی کوالێتی و بەکارهێنان",
     "label-translate": "چالاککردنی وەرگێڕان",
     "label-language": "وەرگێڕان بۆ",
     "change-language": "زمان",
@@ -21,9 +29,15 @@ const translations = {
     "api-key-descrip": "ئەگەر IP ـەکەت بلۆک کرا دەتوانی کلیلەکەی خۆت بەکاربەیت بۆ وەرگێڕانی لە گووگڵ",
     "delete-btn": "سڕینەوە",
     "save-btn": "پاشەکەوتکردن",
-    "premium-title": "پرێمیۆم"
+    "premium-title": "پرێمیۆم",
+    "consent-text": "بۆ وەرگێڕانی ژێرنووس، ناسنامەی ڤیدیۆ و دەقی ژێرنووسەکە دەنێردرێن بۆ ڕاژەکارەکەمان و خزمەتگوزارییەکانی وەرگێڕان. تکایە سیاسەتی تایبەتمەندی و مەرجەکان بخوێنەوە و پەسەندیان بکە.",
+    "consent-accept": "ڕازیم",
+    "terms-link": "مەرجەکانی بەکارهێنان",
+    "privacy-link": "سیاسەتی تایبەتمەندی"
   },
   ar: {
+    "ai-tools": "أدوات الذكاء الاصطناعي",
+    "quality": "تحسين جودة و استخدام",
     "label-translate": "تفعيل الترجمة",
     "label-language": "ترجمة الى",
     "change-language": "اللغة",
@@ -32,7 +46,11 @@ const translations = {
     "api-key-descrip": "في حال تم حظر عنوان IP الخاص بك يمكنك استخدام مفتاح API الخاص بك لترجمة Google",
     "delete-btn": "حذف",
     "save-btn": "حفظ",
-    "premium-title": "بريميوم"
+    "premium-title": "بريميوم",
+    "consent-text": "لترجمة الفيديو يُرسل معرّفه ونص ترجمته إلى خادمنا وإلى خدمات الترجمة. يرجى قراءة سياسة الخصوصية والشروط والموافقة عليها.",
+    "consent-accept": "أوافق",
+    "terms-link": "شروط الاستخدام",
+    "privacy-link": "سياسة الخصوصية"
   }
 };
 
@@ -59,8 +77,8 @@ function updateUILabels(lang) {
 document.addEventListener('DOMContentLoaded', () => {
   const Switch = document.getElementById('toggles-tr');
   const aiToggle = document.getElementById('toggle-ai');
-  const serverTranslateToggle = document.getElementById('toggle-server-translate');
-  const clientFallbackToggle = document.getElementById('toggle-client-fallback');
+  const qualityToggle = document.getElementById('toggle-quality');
+  const qualityKeys = ['SERVER_TRANSLATE_ENABLED', 'CLIENT_FALLBACK_ENABLED', 'SHARE_CLIENT_TRANSLATIONS'];
   const Fromlanguage = document.getElementById('language-select');
   const header = document.getElementById('settings-header');
   const accordion = document.getElementById('settings');
@@ -83,8 +101,7 @@ document.addEventListener('DOMContentLoaded', () => {
     'translationEnabled',
     'Tolanguagevalue',
     'MNLANGUAGE',
-    'SERVER_TRANSLATE_ENABLED',
-    'CLIENT_FALLBACK_ENABLED',
+    ...qualityKeys,
   ], (result) => {
     const translationEnabled = result?.translationEnabled ?? true; // Default
     if (Switch) {
@@ -99,15 +116,14 @@ document.addEventListener('DOMContentLoaded', () => {
         Changelanguage.value = result.MNLANGUAGE;
       }
     }
-    if (serverTranslateToggle) {
-      serverTranslateToggle.checked = result?.SERVER_TRANSLATE_ENABLED !== false;
-    }
-    if (clientFallbackToggle) {
-      clientFallbackToggle.checked = result?.CLIENT_FALLBACK_ENABLED !== false;
-    }
+    // Keep individual preferences from older versions until the user changes this switch.
+    const enabledCount = qualityKeys.filter(key => result?.[key] !== false).length;
+    qualityToggle.checked = enabledCount === qualityKeys.length;
+    qualityToggle.indeterminate = enabledCount > 0 && enabledCount < qualityKeys.length;
+    qualityToggle.disabled = false;
   });
   chrome.storage.local.get(['AI_ENABLED'], (result) => {
-    const aiEnabled = result?.AI_ENABLED !== false;
+    const aiEnabled = result?.AI_ENABLED === true;
     if (aiToggle) {
       aiToggle.checked = aiEnabled;
     }
@@ -149,17 +165,11 @@ document.addEventListener('DOMContentLoaded', () => {
       MsgToContent({ type: 'AI_TOGGLE', enabled: isEnabled });
     });
   }
-  if (serverTranslateToggle) {
-    serverTranslateToggle.addEventListener('change', () => {
-      chrome.storage.local.set({ SERVER_TRANSLATE_ENABLED: serverTranslateToggle.checked });
-      reloadSubtitlesInPage();
-    });
-  }
-  if (clientFallbackToggle) {
-    clientFallbackToggle.addEventListener('change', () => {
-      chrome.storage.local.set({ CLIENT_FALLBACK_ENABLED: clientFallbackToggle.checked });
-    });
-  }
+  qualityToggle.addEventListener('change', () => {
+    const enabled = qualityToggle.checked;
+    const updates = Object.fromEntries(qualityKeys.map(key => [key, enabled]));
+    chrome.storage.local.set(updates, reloadSubtitlesInPage);
+  });
 
   // Change LANGUAGE
   if (Fromlanguage) {
@@ -224,6 +234,21 @@ document.addEventListener('DOMContentLoaded', () => {
       chrome.storage.local.set({ MNLANGUAGE: lang });
     });
   }
+
+  // The settings stay hidden until the privacy policy is accepted.
+  const consentBox = document.getElementById('consent');
+  const appBox = document.getElementById('app');
+  const showSettings = (accepted) => {
+    consentBox.hidden = accepted;
+    appBox.hidden = !accepted;
+  };
+  chrome.storage.local.get(['privacyConsent', 'MNLANGUAGE'], (result) => {
+    updateUILabels(result?.MNLANGUAGE || 'ckb');
+    showSettings(!!result?.privacyConsent);
+  });
+  document.getElementById('consent-accept').addEventListener('click', () => {
+    chrome.storage.local.set({ privacyConsent: 1 }, () => showSettings(true));
+  });
 
   initPremiumUi();
   refreshPlatformBanner();
