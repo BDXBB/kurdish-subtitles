@@ -63,19 +63,24 @@ const tests = {
     assert.match(background, /consent_required/);
   },
 
-  'the popup asks for consent and links both documents'() {
+  'the popup asks for consent in English and links one hosted page'() {
     const popup = read('popup.html');
-    assert.match(popup, /id="consent-accept"/);
-    assert.match(popup, /href="privacy\.html"/);
-    assert.match(popup, /href="terms\.html"/);
-    assert.match(read('popup.js'), /privacyConsent/);
+    assert.match(popup, /id="consent-accept"[^>]*>I agree</);
+    assert.match(popup, /id="consent"[^>]*dir="ltr"/);
+    const links = popup.match(/<a [^>]*href="[^"]*"[^>]*>[^<]*<\/a>/g);
+    assert.equal(links.length, 1);
+    assert.match(links[0], /href="https:\/\/kurdishsub\.bdxhq\.com\/privacy\.html"/);
+    assert.match(links[0], />Terms &amp; Privacy</);
+    const script = read('popup.js');
+    assert.doesNotMatch(script, /consent-text|consent-accept"\s*:|terms-link|privacy-link/);
+    assert.match(script, /privacyConsent/);
   },
 
-  'the legal pages ship with every build'() {
+  'the legal pages are hosted, not bundled'() {
     const packaging = read('scripts/package-extension.js');
     for (const file of ['privacy.html', 'terms.html']) {
-      assert.ok(fs.existsSync(path.join(__dirname, '..', file)), file);
-      assert.ok(packaging.includes(`'${file}'`), `${file} is not packaged`);
+      assert.ok(!fs.existsSync(path.join(__dirname, '..', file)), file);
+      assert.ok(!packaging.includes(`'${file}'`), `${file} is still packaged`);
     }
   },
 };

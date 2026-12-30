@@ -12,11 +12,7 @@ const translations = {
     "api-key-descrip": "In Case Your IP Got Banned You Can Use Your Own Api Key For Google translation",
     "delete-btn": "Delete",
     "save-btn": "Save",
-    "premium-title": "Premium",
-    "consent-text": "To translate subtitles, the video ID and caption text are sent to our server and to translation services. Please read and accept the Privacy Policy and Terms.",
-    "consent-accept": "I agree",
-    "terms-link": "Terms of Use",
-    "privacy-link": "Privacy Policy"
+    "premium-title": "Premium"
   },
   ckb: {
     "ai-tools": "ئامرازەکانی زیرەکیی دەستکرد",
@@ -29,11 +25,7 @@ const translations = {
     "api-key-descrip": "ئەگەر IP ـەکەت بلۆک کرا دەتوانی کلیلەکەی خۆت بەکاربەیت بۆ وەرگێڕانی لە گووگڵ",
     "delete-btn": "سڕینەوە",
     "save-btn": "پاشەکەوتکردن",
-    "premium-title": "پرێمیۆم",
-    "consent-text": "بۆ وەرگێڕانی ژێرنووس، ناسنامەی ڤیدیۆ و دەقی ژێرنووسەکە دەنێردرێن بۆ ڕاژەکارەکەمان و خزمەتگوزارییەکانی وەرگێڕان. تکایە سیاسەتی تایبەتمەندی و مەرجەکان بخوێنەوە و پەسەندیان بکە.",
-    "consent-accept": "ڕازیم",
-    "terms-link": "مەرجەکانی بەکارهێنان",
-    "privacy-link": "سیاسەتی تایبەتمەندی"
+    "premium-title": "پرێمیۆم"
   },
   ar: {
     "ai-tools": "أدوات الذكاء الاصطناعي",
@@ -46,11 +38,7 @@ const translations = {
     "api-key-descrip": "في حال تم حظر عنوان IP الخاص بك يمكنك استخدام مفتاح API الخاص بك لترجمة Google",
     "delete-btn": "حذف",
     "save-btn": "حفظ",
-    "premium-title": "بريميوم",
-    "consent-text": "لترجمة الفيديو يُرسل معرّفه ونص ترجمته إلى خادمنا وإلى خدمات الترجمة. يرجى قراءة سياسة الخصوصية والشروط والموافقة عليها.",
-    "consent-accept": "أوافق",
-    "terms-link": "شروط الاستخدام",
-    "privacy-link": "سياسة الخصوصية"
+    "premium-title": "بريميوم"
   }
 };
 
