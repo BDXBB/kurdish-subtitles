@@ -82,6 +82,14 @@
         "src/caption/yt_timedtext.js"
       ],
       "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://www.linkedin.com/learning/*"
+      ],
+      "js": [
+        "src/caption/linkedin_cues.js"
+      ]
     }
   ],
   "browser_action": {

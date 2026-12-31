@@ -28,7 +28,7 @@ function linkedInContext({ dataset, textTracks = [], cached = null } = {}) {
   const video = { dataset: dataset || {}, textTracks };
   const context = load(section(content, 'function buildLinkedInCacheId', 'async function fetchSubtitlesForHost'), {
     URL,
-    document: { querySelector: () => video },
+    document: { querySelector: (selector) => (selector === '.video-js' ? null : video) },
     settings: { Tolanguagevalue: 'ckb' },
     subtitlesAreTranslated: true,
     setSubtitleStatusReason() {},
@@ -118,6 +118,79 @@ const tests = {
     assert.equal(context.lastVideoSrc, 'blob:lesson');
     await running;
     assert.equal(context.lastVideoSrc, 'blob:lesson');
+  },
+
+  async 'the whole caption track is read from the signed-in player'() {
+    let bridge;
+    const attributes = {};
+    const track = { language: 'en-US', mode: 'disabled', cues: [{ startTime: 0, endTime: 2, text: 'Hi\nthere' }] };
+    const element = {
+      player: { textTracks: () => [track] },
+      setAttribute: (name, value) => { attributes[name] = value; },
+      getAttribute: (name) => attributes[name] ?? null,
+      removeAttribute: (name) => { delete attributes[name]; },
+    };
+    const video = { dataset: {}, textTracks: [] };
+    const document = {
+      querySelector: (selector) => (selector === '.video-js' ? element : video),
+      addEventListener: (name, listener) => { bridge = listener; },
+      dispatchEvent: () => bridge(),
+    };
+    load(read('src/caption/linkedin_cues.js'), { document });
+    const loaded = [];
+    const context = load(section(content, 'function buildLinkedInCacheId', 'async function fetchSubtitlesForHost'), {
+      document,
+      CustomEvent: class {},
+      window: { location: { pathname: '/learning/course/lesson' } },
+      subtitlesAreTranslated: true,
+      setSubtitleStatusReason() {},
+      ensurePersistentTranslationCache: async (id) => loaded.push(id),
+      normalizeSubtitleText: (text) => text.replace(/\s+/g, ' ').trim(),
+    });
+    const result = await context.fetchLinkedInSubtitles();
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), [{ start: 0, end: 2, text: 'Hi there' }]);
+    assert.equal(track.mode, 'hidden');
+    assert.equal(context.subtitlesAreTranslated, false);
+    assert.deepEqual(loaded, ['linkedin:/learning/course/lesson']);
+  },
+
+  async 'subtitles are reloaded only when the player has a different caption track'() {
+    let text = 'first lesson';
+    let reloads = 0;
+    let now = 0;
+    const element = {
+      setAttribute() {},
+      removeAttribute() {},
+      getAttribute: () => JSON.stringify([[0, 2, text]]),
+    };
+    const video = { dataset: {}, textTracks: [] };
+    const context = load(section(content, 'function buildLinkedInCacheId', 'async function fetchSubtitlesForHost'), {
+      document: { querySelector: (selector) => (selector === '.video-js' ? element : video), dispatchEvent() {} },
+      CustomEvent: class {},
+      Date: { now: () => (now += 1000) },
+      window: { location: { pathname: '/learning/course/lesson' } },
+      settings: { translationEnabled: true },
+      mainInFlight: false,
+      main: () => { reloads += 1; },
+      setSubtitleStatusReason() {},
+      ensurePersistentTranslationCache: async () => {},
+      normalizeSubtitleText: (value) => value,
+    });
+    await context.fetchLinkedInSubtitles();
+    context.refreshLinkedInCues();
+    assert.equal(reloads, 0);
+    text = 'second lesson';
+    context.refreshLinkedInCues();
+    assert.equal(reloads, 1);
+  },
+
+  'both builds load the LinkedIn caption bridge'() {
+    for (const file of ['manifest.json', 'manifest-firefox.json']) {
+      const entry = JSON.parse(read(file)).content_scripts.find((item) => item.js.includes('src/caption/linkedin_cues.js'));
+      assert.deepEqual(entry.matches, ['https://www.linkedin.com/learning/*']);
+      assert.equal(entry.world, file === 'manifest.json' ? 'MAIN' : undefined);
+    }
+    assert.ok(read('scripts/package-extension.js').includes('src/caption/linkedin_cues.js'));
   },
 
   'a VTT file with Windows line endings is split into cues'() {

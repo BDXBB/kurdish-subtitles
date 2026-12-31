@@ -74,6 +74,15 @@
       ],
       "run_at": "document_start",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.linkedin.com/learning/*"
+      ],
+      "js": [
+        "src/caption/linkedin_cues.js"
+      ],
+      "world": "MAIN"
     }
   ],
   "action": {

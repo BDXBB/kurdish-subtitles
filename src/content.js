@@ -2972,9 +2972,36 @@ function readLinkedInTextTrack(video) {
   return cues.length ? cues : undefined;
 }
 
-// The signed-in player draws captions itself: there is no caption URL and no
-// video text track, so each line is translated as it appears on screen.
+// The signed-in player has no caption URL and no video text track. Its whole
+// caption track is asked from linkedin_cues.js; until that answers, each line is
+// translated as the player draws it.
 let linkedInCue = '';
+let linkedInCuesKey = '';
+let linkedInCheckedAt = 0;
+
+function readLinkedInPlayerCues() {
+  const element = document.querySelector('.video-js');
+  if (!element) return undefined;
+  element.removeAttribute('data-kcfs-cues');
+  document.dispatchEvent(new CustomEvent('kcfs:linkedin-cues')); // answered before this returns
+  const cues = JSON.parse(element.getAttribute('data-kcfs-cues') || '[]')
+    .map(([start, end, text]) => ({ start, end, text: normalizeSubtitleText(text) }));
+  return cues.length ? cues : undefined;
+}
+
+function getLinkedInCuesKey(cues) {
+  return cues ? `${cues.length}|${cues[0].text}|${cues[cues.length - 1].text}` : '';
+}
+
+// The track arrives after the player, and changes with the lesson.
+function refreshLinkedInCues() {
+  const video = document.querySelector('video');
+  if (!video || video.dataset.captionsUrl || video.textTracks.length) return;
+  if (!settings.translationEnabled || mainInFlight || Date.now() - linkedInCheckedAt < 500) return;
+  linkedInCheckedAt = Date.now();
+  const cues = readLinkedInPlayerCues();
+  if (cues && getLinkedInCuesKey(cues) !== linkedInCuesKey) main();
+}
 
 async function syncLinkedInLiveCaption() {
   const video = document.querySelector('video');
@@ -2983,6 +3010,11 @@ async function syncLinkedInLiveCaption() {
   if (!settings.translationEnabled) {
     linkedInCue = '';
     display.style.opacity = '';
+    return;
+  }
+  if (linkedInCuesKey && subtitles?.length) {
+    // The whole track is being shown; hide the player's own line while it is.
+    display.style.opacity = document.getElementById('ckb-subtitle')?.textContent ? '0' : '';
     return;
   }
 
@@ -3009,6 +3041,14 @@ async function fetchLinkedInSubtitles() {
 
   const captionsUrl = video.dataset.captionsUrl;
   if (!captionsUrl || !isLinkedInCaptionsUrl(captionsUrl)) {
+    const playerCues = readLinkedInPlayerCues();
+    linkedInCuesKey = getLinkedInCuesKey(playerCues);
+    if (playerCues) {
+      subtitlesAreTranslated = false;
+      setSubtitleStatusReason(null);
+      await ensurePersistentTranslationCache(buildLinkedInCacheId(window.location.pathname));
+      return playerCues;
+    }
     const cues = readLinkedInTextTrack(video);
     if (cues) subtitlesAreTranslated = false;
     return cues;
@@ -6633,7 +6673,10 @@ function handleLocationChange() {
 // Thank You Stackoverflow https://stackoverflow.com/questions/56889759/how-javascript-engine-detects-dom-changes
 const observer = new MutationObserver((doc) => {
   refreshAiAvailability();
-  if (window.location.hostname.includes('linkedin.com')) syncLinkedInLiveCaption();
+  if (window.location.hostname.includes('linkedin.com')) {
+    refreshLinkedInCues();
+    syncLinkedInLiveCaption();
+  }
   if (handleLocationChange()) {
     return;
   } else if (window.location.hostname.includes('udemy.com')) {

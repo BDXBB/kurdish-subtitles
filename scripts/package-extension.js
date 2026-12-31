@@ -25,6 +25,7 @@ const INCLUDE = [
   'src/caption/yt_caption_od.js',
   'src/caption/yt_caption.js',
   'src/caption/yt_timedtext.js',
+  'src/caption/linkedin_cues.js',
   'src/icons/128.png',
 ];
 
