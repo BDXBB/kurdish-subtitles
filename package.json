@@ -1,6 +1,6 @@
 {
   "name": "kurdish-subtitles-extension",
-  "version": "2.3.3",
+  "version": "2.4.0",
   "private": true,
   "description": "Kurdish Subtitles browser extension",
   "scripts": {
@@ -12,9 +12,9 @@
     "build:edge": "node scripts/package-extension.js --browser=edge --outdir=release/edge --no-zip",
     "build:firefox": "node scripts/package-extension.js --browser=firefox --outdir=release/firefox --no-zip",
     "package": "npm run package:chrome && npm run package:edge && npm run package:firefox && node scripts/package-extension.js --checksums",
-    "package:chrome": "node scripts/package-extension.js --browser=chrome --outdir=release/chrome --zip=release/packages/kurdish-subtitles-chrome-v2.3.3.zip",
-    "package:edge": "node scripts/package-extension.js --browser=edge --outdir=release/edge --zip=release/packages/kurdish-subtitles-edge-v2.3.3.zip",
-    "package:firefox": "node scripts/package-extension.js --browser=firefox --outdir=release/firefox --zip=release/packages/kurdish-subtitles-firefox-v2.3.3.zip"
+    "package:chrome": "node scripts/package-extension.js --browser=chrome --outdir=release/chrome --zip=release/packages/kurdish-subtitles-chrome-v2.4.0.zip",
+    "package:edge": "node scripts/package-extension.js --browser=edge --outdir=release/edge --zip=release/packages/kurdish-subtitles-edge-v2.4.0.zip",
+    "package:firefox": "node scripts/package-extension.js --browser=firefox --outdir=release/firefox --zip=release/packages/kurdish-subtitles-firefox-v2.4.0.zip"
   },
   "devDependencies": {
     "ws": "^8.21.3"

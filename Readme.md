@@ -26,7 +26,7 @@
     *   YouTube ✅
     *   FrontendMaster ✅
     *   Udemy ✅
-    *   linkedin
+    *   LinkedIn Learning ✅
     *   *(More platforms soon?)*
 *   **AI Assistant:** Ask questions and chat about the video using AI
     > **Note ⚠️:** Some free AI models are used, so it may be slow or unavailable sometimes

@@ -7,7 +7,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..');
-const VERSION = '2.3.3';
+const VERSION = '2.4.0';
 
 const INCLUDE = [
   'manifest.json',
