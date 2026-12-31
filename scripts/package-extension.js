@@ -89,8 +89,9 @@ function zipDir(srcdir, zipPath) {
   if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
   const absZip = path.resolve(zipPath);
   if (process.platform === 'win32') {
-    const ps = `Compress-Archive -Path '${srcdir.replace(/'/g, "''")}\\*' -DestinationPath '${absZip.replace(/'/g, "''")}' -Force`;
-    execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], { stdio: 'inherit' });
+    // Compress-Archive writes backslash entry names, which the stores reject.
+    const tar = path.join(process.env.SystemRoot, 'System32', 'tar.exe');
+    execFileSync(tar, ['-a', '-cf', absZip, ...fs.readdirSync(srcdir)], { cwd: srcdir, stdio: 'inherit' });
   } else {
     execFileSync('zip', ['-r', '-q', absZip, '.'], { cwd: srcdir, stdio: 'inherit' });
   }

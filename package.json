@@ -4,7 +4,7 @@
   "private": true,
   "description": "Kurdish Subtitles browser extension",
   "scripts": {
-    "test": "node tests/hmac.test.js && node tests/caption-flow.test.js && node tests/ai-fetch-allowlist.test.js && node tests/ai-provider-fallback.test.js && node tests/premium-disabled.test.js && node tests/youtube-captions.test.js && node tests/subtitle-index.test.js && node tests/extension-bugs.test.js && node tests/linkedin.test.js && node tests/privacy-consent.test.js",
+    "test": "node tests/hmac.test.js && node tests/caption-flow.test.js && node tests/ai-fetch-allowlist.test.js && node tests/ai-provider-fallback.test.js && node tests/premium-disabled.test.js && node tests/youtube-captions.test.js && node tests/subtitle-index.test.js && node tests/extension-bugs.test.js && node tests/linkedin.test.js && node tests/privacy-consent.test.js && node tests/package-zip.test.js",
     "qa:youtube": "npm run build:chrome && node scripts/qa-youtube-cdp.js",
     "dev": "node scripts/package-extension.js --browser=chrome --outdir=dist/chrome --no-zip",
     "build": "npm run build:chrome && npm run build:edge && npm run build:firefox",
